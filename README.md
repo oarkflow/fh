@@ -25,6 +25,7 @@ Full reference documentation lives in [`docs/`](docs/README.md).
 - **Codec system** — pluggable body parsers for JSON (grow-on-demand buffer), XML, form, multipart, CSV, NDJSON, text, and binary.
 - **77 built-in middleware packages** — security, CORS, CSRF, rate limiting, redirects, trailing slash, favicon, caching, circuit breaking, tracing, metrics, sessions, and compliance.
 - **Reliability layer** — request journaling, idempotency keys, durable async queue, outbox/inbox, and dead letter queues (DLQ) without external queue services.
+- **FHX/1 replayable exchanges** — transport-neutral request/reply frames with JSON or compact binary codecs, resumable HTTP uploads/downloads, bounded memory/file stores, and at-least-once checkpoints.
 - **Compliance layer** — 10 compliance profiles (Business, Professional, Enterprise, Strict, Financial, Healthcare, Government) with auto-mounted evidence endpoints.
 - **Zero-allocation pool design** — `sync.Pool` recycling for request contexts, byte buffers, HPACK decoders, and writers.
 - **Hardened TLS/mTLS** — TLS 1.3 config builder, verified peer state extraction, cert pinning, OCSP stapling, and ACME / Let's Encrypt automation.
@@ -744,7 +745,7 @@ See [`benchmarks/`](benchmarks/README.md) for cross-framework comparisons agains
 
 ## Documentation
 
-Full reference documentation is in [`docs/README.md`](docs/README.md), covering configuration, routing, codecs, middleware, the reliability layer, HTTP/2, WebSocket, MIRA-T/1, native features (typed endpoints, OpenAPI, SSE), security, and performance.
+Full reference documentation is in [`docs/README.md`](docs/README.md), covering configuration, routing, codecs, middleware, the reliability layer, HTTP/2, WebSocket, FHX/1, MIRA-T/1, native features (typed endpoints, OpenAPI, SSE), security, and performance.
 
 ## Known Limitations
 

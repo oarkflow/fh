@@ -39,6 +39,7 @@ options rather than a `Config` value.
 | [HTTP/2](http2.md) | TLS ALPN, h2c prior knowledge, h2c upgrade, framing, flow control, HPACK |
 | [WebSocket](websocket.md) | RFC 6455 WebSocket, low-level `Conn`, `EventHub` pub/sub |
 | [HTTP Client](http-client.md) | Outbound `fh.NewClient` HTTP/1.1 + HTTP/2 client with resilience and security |
+| [FHX/1 Exchanges](fhx.md) | Transport-neutral framed request/reply, resumable uploads/downloads, codecs, and storage |
 | [MIRA-T/1 Native UDP](mira/transport.md) | Opt-in encrypted UDP sessions and trust boundaries; see the [complete guide and runnable examples](../examples/mira/README.md) for wire format and real application scenarios |
 
 ## Platform features
