@@ -14,7 +14,8 @@ import (
 // request-id, rate limiter, metrics, and JSON response serialization).
 //
 // Run with:
-//   go test -bench=BenchmarkResilientServerThroughput -benchtime=3s ./examples/production-resilient
+//
+//	go test -bench=BenchmarkResilientServerThroughput -benchtime=3s ./examples/production-resilient
 func BenchmarkResilientServerThroughput(b *testing.B) {
 	cfg := DefaultServerConfig()
 	cfg.RateLimitMax = 1_000_000 // allow high benchmark throughput

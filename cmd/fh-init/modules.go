@@ -125,7 +125,11 @@ func applyModules(source, root, module string, mods []moduleSpec) error {
 			return fmt.Errorf("module %s: %w", spec.Name, err)
 		}
 		if len(spec.Env) > 0 {
-			env.WriteString("\n# --- module: ");env.WriteString(spec.Name);env.WriteString(" ---\n");env.WriteString(strings.Join(spec.Env, "\n"));env.WriteString("\n")
+			env.WriteString("\n# --- module: ")
+			env.WriteString(spec.Name)
+			env.WriteString(" ---\n")
+			env.WriteString(strings.Join(spec.Env, "\n"))
+			env.WriteString("\n")
 		}
 	}
 	requires := map[string]string{}
@@ -143,7 +147,11 @@ func applyModules(source, root, module string, mods []moduleSpec) error {
 		var b strings.Builder
 		b.WriteString("\nrequire (\n")
 		for _, path := range paths {
-			b.WriteString("\t");b.WriteString(path);b.WriteString(" ");b.WriteString(requires[path]);b.WriteString("\n")
+			b.WriteString("\t")
+			b.WriteString(path)
+			b.WriteString(" ")
+			b.WriteString(requires[path])
+			b.WriteString("\n")
 		}
 		b.WriteString(")\n")
 		gm, err := os.OpenFile(filepath.Join(root, "go.mod"), os.O_APPEND|os.O_WRONLY, 0o644)

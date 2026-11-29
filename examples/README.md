@@ -1,6 +1,7 @@
 # Examples
 
 - [FHX/1 replayable exchanges](fhx/README.md)
+- [Cross-transport continuity sessions](continuity/README.md)
 
 Runnable fh examples are organized by feature. Start with [MIRA-T/1 examples](mira/README.md)
 for the native UDP transport, HTTPS browser gateway, durable replay, mobile

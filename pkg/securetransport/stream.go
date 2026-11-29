@@ -265,15 +265,15 @@ func (e *StreamEncoder) Close() error {
 // StreamDecoder returns plaintext only after the corresponding record has
 // passed AEAD authentication. Read returns EOF only after the final record.
 type StreamDecoder struct {
-	in          io.Reader
-	cipher      streamCipher
-	maxBody     uint64
-	total       uint64
-	chunk       []byte
+	in           io.Reader
+	cipher       streamCipher
+	maxBody      uint64
+	total        uint64
+	chunk        []byte
 	chunkBacking []byte
-	head        bool
-	finished    bool
-	terminalErr error
+	head         bool
+	finished     bool
+	terminalErr  error
 }
 
 func NewStreamDecoder(in io.Reader, key [32]byte, meta StreamMetadata, binding StreamBinding, limits Limits) (*StreamDecoder, error) {

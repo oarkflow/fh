@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Continuity · Report stream</title>
+    <link rel="stylesheet" href="/continuity-ui/app.css">
+    <script src="/continuity-ui/app.js" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <a class="brand" href="/continuity-ui/" aria-label="Continuity demo home">
+          <span class="brand-mark" aria-hidden="true">↻</span>
+          <span>fh <span class="brand-divider">/</span> continuity</span>
+        </a>
+        <span class="eyebrow">Cross-transport session prototype</span>
+        <h1>Keep the work moving.</h1>
+        <p class="intro">Follow a long-running report across reconnects. The event journal stays put while the transport changes.</p>
+        <div class="transport-line"><span class="pulse" aria-hidden="true"></span><span id="connection-label" role="status">Not connected</span></div>
+      </header>
+
+      <section class="scenario panel" aria-labelledby="scenario-title">
+        <div class="scenario-intro">
+          <span class="step">BUSINESS USE CASE · MONTH-END FINANCE</span>
+          <h2 id="scenario-title">Get the revenue report to the analyst, even if they go offline.</h2>
+          <p>At month-end, a finance analyst requests a CSV of last month's revenue to reconcile the close. The export scans millions of transactions and takes several minutes. During that time, they leave the office, switch networks, or close the laptop.</p>
+        </div>
+        <div class="business-outcomes">
+          <article><span class="outcome-label">Without a resumable job</span><p>The analyst returns to a spinner or a failed request. They may start the expensive export again, creating duplicate work and delaying reconciliation.</p></article>
+          <article><span class="outcome-label">With a durable session</span><p>The server keeps the one report job running. On return, the analyst sees the latest progress or completion and can retrieve that same report without restarting it.</p></article>
+        </div>
+        <ol class="workflow-steps">
+          <li><span class="workflow-number">01</span><div><b>Request one report</b><p><strong>New session</strong> stands in for the report API creating a job and saving its session ID with the job record.</p></div></li>
+          <li><span class="workflow-number">02</span><div><b>Show the analyst what is happening</b><p>The worker sends started, progress, and completed milestones while it builds the revenue export.</p></div></li>
+          <li><span class="workflow-number">03</span><div><b>Let the analyst reconnect</b><p>Switch SSE to WebSocket or disconnect, then reconnect. The worker is independent of the browser connection.</p></div></li>
+          <li><span class="workflow-number">04</span><div><b>Continue the same job</b><p>Replay resumes after the last processed milestone, so the analyst catches up instead of requesting another export.</p></div></li>
+        </ol>
+        <p class="scenario-note"><b>Prototype scope:</b> this page simulates job milestones; it does not query financial data or generate a CSV. The buttons play the worker's role. In production, a report API queues a separate worker, the worker writes the file to report storage, and the browser only follows the job and retrieves the finished file.</p>
+      </section>
+
+      <section class="workspace" aria-label="Report workflow">
+        <div class="controls panel">
+          <div class="section-heading">
+            <div><span class="step">01</span><h2>Report session</h2></div>
+            <span id="session-state" class="state-pill">No session</span>
+          </div>
+          <p class="muted">Walk through the analyst's report request: create the job session, play its milestones, then interrupt and resume the connection.</p>
+
+          <label for="session-id">Session ID</label>
+          <div class="input-row">
+            <input id="session-id" type="text" autocomplete="off" spellcheck="false" placeholder="Create a session to begin">
+            <button id="create-session" class="button button-primary" type="button">New session</button>
+          </div>
+
+          <div class="control-group">
+            <span class="control-label">Live transport</span>
+            <div class="button-row">
+              <button id="connect-sse" class="button button-secondary" type="button" disabled>Connect SSE</button>
+              <button id="connect-ws" class="button button-secondary" type="button" disabled>Switch to WebSocket</button>
+              <button id="disconnect" class="button button-quiet" type="button" disabled>Disconnect</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <span class="control-label">Simulated report worker · publishes job events</span>
+            <div class="button-row">
+              <button id="publish-start" class="button button-secondary" type="button" disabled>Start report</button>
+              <button id="publish-progress" class="button button-secondary" type="button" disabled>Publish progress</button>
+              <button id="publish-complete" class="button button-primary" type="button" disabled>Complete report</button>
+            </div>
+          </div>
+
+          <div class="checkpoint">
+            <span class="control-label">Committed cursor</span>
+            <strong id="cursor-value">0</strong>
+            <span class="muted">Saved in this browser after processing</span>
+          </div>
+          <p id="notice" class="notice" role="status" aria-live="polite">Create a session to start the workflow.</p>
+        </div>
+
+        <aside class="side-column">
+          <section class="panel contract-card">
+            <span class="step">DELIVERY CONTRACT</span>
+            <h2>At least once.<br>Safe to retry.</h2>
+            <ol class="contract-list">
+              <li><span>1</span><div><b>Receive</b><small>Events carry a stable ID and ordered cursor.</small></div></li>
+              <li><span>2</span><div><b>Commit</b><small>Apply the event and save your cursor.</small></div></li>
+              <li><span>3</span><div><b>Acknowledge</b><small>Advance only after your effect is durable.</small></div></li>
+            </ol>
+          </section>
+          <section class="panel session-card">
+            <div class="section-heading"><div><span class="step">02</span><h2>Session details</h2></div></div>
+            <dl>
+              <div><dt>Transport</dt><dd id="transport-value">—</dd></div>
+              <div><dt>Replay from</dt><dd id="replay-value">0</dd></div>
+              <div><dt>Consumer</dt><dd>browser-demo</dd></div>
+            </dl>
+            <p class="fine-print">Demo owner is <code>local-demo-user</code>. Production apps must authenticate and authorize every session request.</p>
+          </section>
+        </aside>
+      </section>
+
+      <section class="panel timeline-panel" aria-labelledby="timeline-title">
+        <div class="section-heading timeline-heading">
+          <div><span class="step">03</span><h2 id="timeline-title">Event timeline</h2></div>
+          <span id="event-count" class="count">0 events</span>
+        </div>
+        <div id="empty-state" class="empty-state">
+          <span class="empty-icon" aria-hidden="true">⌁</span>
+          <p>Waiting for report events</p>
+          <small>Start a report or publish a sample event to see the shared journal.</small>
+        </div>
+        <ol id="event-list" class="event-list" aria-live="polite" aria-relevant="additions"></ol>
+      </section>
+      <footer><span>Built on fh continuity</span><span>One journal · multiple transports</span></footer>
+    </main>
+  </body>
+</html>
