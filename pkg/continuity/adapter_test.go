@@ -232,3 +232,29 @@ func TestHTTPAckCannotSkip(t *testing.T) {
 		t.Fatalf("skip ack status=%d body=%s", r.StatusCode, b)
 	}
 }
+
+func TestHTTPValidatesSessionBeforeStreaming(t *testing.T) {
+	store := continuity.NewMemoryStore()
+	session, err := continuity.NewSession("test-owner", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Create(context.Background(), session); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := request(t, store, http.MethodGet, "/sessions/"+session.ID, "", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("existing session status=%d body=%s", resp.StatusCode, b)
+	}
+	resp.Body.Close()
+
+	resp = request(t, store, http.MethodGet, "/sessions/test/events?after=0", "", nil, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("missing session SSE status=%d body=%s", resp.StatusCode, b)
+	}
+}

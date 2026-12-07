@@ -11,6 +11,7 @@
   const emptyState = byID("empty-state");
   const consumer = "browser-demo";
   const eventNames = ["report.started", "report.progress", "report.completed", "report.cancel", "sensor.reading"];
+  const sessionActions = ["connect-sse", "connect-ws", "publish-start", "publish-progress", "publish-complete"];
 
   let source = null;
   let socket = null;
@@ -20,6 +21,7 @@
   let processedEvents = [];
   let processing = Promise.resolve();
   let eventCount = 0;
+  let validationSequence = 0;
 
   function announce(message, isError = false) {
     notice.textContent = message;
@@ -61,6 +63,46 @@
 
   function currentSession() { return sessionInput.value.trim(); }
 
+  function setSessionActions(enabled) {
+    for (const id of sessionActions) byID(id).disabled = !enabled;
+  }
+
+  async function validateSession(sessionID) {
+    const response = await fetch(`/continuity/${encodeURIComponent(sessionID)}`);
+    if (response.status === 404) {
+      throw Object.assign(new Error("Session not found or expired. Create a new session or enter its actual session ID."), { status: 404 });
+    }
+    if (!response.ok) {
+      throw Object.assign(new Error(`Could not validate session (${response.status}).`), { status: response.status });
+    }
+    return response.json();
+  }
+
+  async function restoreSession(sessionID) {
+    const sequence = ++validationSequence;
+    closeTransport();
+    setSessionActions(false);
+    if (!sessionID) {
+      sessionState.textContent = "No session";
+      sessionState.classList.remove("active");
+      announce("Create a new session or enter an existing session ID.");
+      return;
+    }
+    sessionState.textContent = "Checking…";
+    sessionState.classList.remove("active");
+    announce("Checking that session ID with the server…");
+    try {
+      await validateSession(sessionID);
+      if (sequence !== validationSequence || currentSession() !== sessionID) return;
+      showSession(sessionID);
+      announce("Existing session loaded. Reconnect to replay its report events.");
+    } catch (error) {
+      if (sequence !== validationSequence || currentSession() !== sessionID) return;
+      sessionState.textContent = error.status === 404 ? "Not found" : "Unavailable";
+      announce(error.message, true);
+    }
+  }
+
   function showSession(sessionID) {
     sessionInput.value = sessionID;
     const state = loadState(sessionID);
@@ -76,10 +118,11 @@
     byID("replay-value").textContent = String(committedCursor);
     sessionState.textContent = "Ready";
     sessionState.classList.add("active");
-    for (const id of ["connect-sse", "connect-ws", "publish-start", "publish-progress", "publish-complete"]) byID(id).disabled = false;
+    setSessionActions(true);
   }
 
   async function createSession() {
+    validationSequence++;
     closeTransport();
     announce("Creating an owner-scoped session…");
     try {
@@ -103,10 +146,17 @@
     setTransport("", false);
   }
 
-  function connectSSE() {
+  async function connectSSE() {
     const sessionID = currentSession();
     if (!sessionID) return announce("Create or enter a session ID first.", true);
     closeTransport();
+    try {
+      await validateSession(sessionID);
+    } catch (error) {
+      announce(error.message, true);
+      return;
+    }
+    if (currentSession() !== sessionID) return;
     byID("replay-value").textContent = String(committedCursor);
     const url = `/continuity/${encodeURIComponent(sessionID)}/events?after=${committedCursor}`;
     const stream = new EventSource(url);
@@ -116,12 +166,21 @@
       setTransport("SSE", true);
       void flushAcknowledgments(sessionID);
     };
-    stream.onerror = () => {
+    stream.onerror = async () => {
       if (source === stream) {
         // Close EventSource before its built-in reconnect can send a
         // Last-Event-ID that is newer than our committed application cursor.
         stream.close();
         source = null;
+        try {
+          await validateSession(sessionID);
+        } catch (error) {
+          if (error.status === 404) {
+            setTransport("SSE", false);
+            announce(error.message, true);
+            return;
+          }
+        }
         connectionLabel.textContent = "SSE reconnecting…";
         pulse.classList.remove("live");
         window.setTimeout(() => {
@@ -136,10 +195,17 @@
     announce(`Following after cursor ${committedCursor}. Reconnects resume from the saved application cursor.`);
   }
 
-  function connectWebSocket() {
+  async function connectWebSocket() {
     const sessionID = currentSession();
     if (!sessionID) return announce("Create or enter a session ID first.", true);
     closeTransport();
+    try {
+      await validateSession(sessionID);
+    } catch (error) {
+      announce(error.message, true);
+      return;
+    }
+    if (currentSession() !== sessionID) return;
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${scheme}//${location.host}/continuity/${encodeURIComponent(sessionID)}/ws`, "fh-continuity.v1");
     socket = ws;
@@ -168,7 +234,11 @@
     ws.onerror = () => announce("WebSocket connection failed. Check that the server is running.", true);
   }
 
-  function enqueue(raw, sessionID) {
+  function enqueue(raw, sessionID = currentSession()) {
+    if (!sessionID) {
+      announce("Cannot process an event without an active session. Reconnect to the session first.", true);
+      return;
+    }
     processing = processing.then(async () => {
       let event;
       try { event = JSON.parse(raw); }
@@ -261,6 +331,7 @@
       const response = await fetch(`/continuity/${encodeURIComponent(sessionID)}/events`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(envelope)
       });
+      if (response.status === 404) throw new Error("Session not found or expired. Create a new session or enter its actual session ID.");
       if (!response.ok) throw new Error(`Publish failed (${response.status}): ${await response.text()}`);
       const event = await response.json();
       announce(`${type} stored at cursor ${event.cursor}.`);
@@ -283,8 +354,5 @@
   byID("publish-progress").addEventListener("click", () => publishEvent("report.progress", `page-${Date.now()}`, { pages_done: 4, pages_total: 8, percent: 50 }));
   byID("publish-complete").addEventListener("click", () => publishEvent("report.completed", "complete", { report_id: "report-42", download_url: "https://reports.example/report-42.csv" }));
 
-  sessionInput.addEventListener("change", () => {
-    const id = currentSession();
-    if (id) showSession(id);
-  });
+  sessionInput.addEventListener("change", () => { void restoreSession(currentSession()); });
 })();

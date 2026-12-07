@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/oarkflow/fh"
@@ -50,7 +51,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	app := fh.New(fh.WithSecureByDefault(true))
+	app := fh.New(
+		fh.WithSecureByDefault(true),
+		fh.WithShutdownTimeout(5*time.Second),
+	)
 	adapter := &continuity.Adapter{Store: store, Owner: func(fh.Ctx) string { return "local-demo-user" }}
 	if err = adapter.RegisterHTTP(app, "/continuity"); err != nil {
 		log.Fatal(err)
@@ -82,7 +86,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("continuity HTTP/SSE/WebSocket listening on :8080; MIRA TLS=%s UDP=%s", miraServer.TLSAddr(), miraServer.Addr())
+	log.Printf("continuity HTTP/SSE/WebSocket listening on :8080; MIRA TLS=%s UDP=%s (press Ctrl+C to stop; Ctrl+Z suspends and keeps ports open)", miraServer.TLSAddr(), miraServer.Addr())
 	if err := app.ListenWithGracefulShutdown(":8080"); err != nil {
 		log.Fatal(err)
 	}

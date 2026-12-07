@@ -42,6 +42,17 @@ cd examples/continuity
 MIRA_CERT_DIR=./dev-certs go run .
 ```
 
+Stop the server with **Ctrl+C**. The example handles SIGINT/SIGTERM and gives
+open browser streams up to five seconds to close. Ctrl+Z sends SIGTSTP, which
+suspends the process without running shutdown; the HTTP and MIRA ports stay
+bound until that suspended process is resumed or terminated. If a port is
+already occupied, find and terminate that process instead of killing the port:
+
+```sh
+lsof -nP -iTCP:8080 -sTCP:LISTEN
+kill -TERM <pid>
+```
+
 Without `MIRA_CERT_DIR`, the server creates an ephemeral in-memory CA, which is
 useful for in-process tests but cannot authenticate an external device client.
 Generated development credentials are short-lived test keys, not production

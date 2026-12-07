@@ -74,6 +74,17 @@ func (a *Adapter) RegisterHTTP(app *fh.App, basePath string) error {
 		}
 		return c.Status(fh.StatusCreated).JSON(session)
 	})
+	app.Get(basePath+"/:id", func(c fh.Ctx) error {
+		owner := a.Owner(c)
+		if owner == "" {
+			return c.SendStatus(fh.StatusUnauthorized)
+		}
+		session, err := a.Store.Get(c.Context(), owner, c.Param("id"))
+		if err != nil {
+			return mapStoreError(c, err)
+		}
+		return c.JSON(session)
+	})
 	app.Post(basePath+"/:id/events", func(c fh.Ctx) error {
 		owner := a.Owner(c)
 		if owner == "" {
@@ -117,6 +128,9 @@ func (a *Adapter) RegisterHTTP(app *fh.App, basePath string) error {
 		after, err := parseCursor(c.Get("Last-Event-ID"), c.Query("after"))
 		if err != nil {
 			return c.SendStatus(fh.StatusBadRequest)
+		}
+		if _, err = a.Store.Get(c.Context(), owner, c.Param("id")); err != nil {
+			return mapStoreError(c, err)
 		}
 		streamer, ok := c.(interface {
 			SSE(func(*fh.SSE) error) error
@@ -170,6 +184,9 @@ func (a *Adapter) RegisterHTTP(app *fh.App, basePath string) error {
 			return c.SendStatus(fh.StatusUnauthorized)
 		}
 		id, ctx := c.Param("id"), c.Context()
+		if _, err := a.Store.Get(ctx, owner, id); err != nil {
+			return mapStoreError(c, err)
+		}
 		handler := websocket.NewWithConfig(wsCfg, func(conn *websocket.Conn) error { return a.serveWebSocket(ctx, owner, id, conn) })
 		return handler(c)
 	})
