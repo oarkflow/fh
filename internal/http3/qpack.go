@@ -89,9 +89,6 @@ func DecodeFieldSectionWithDecoder(src []byte, maxBytes, maxFields int, decoder 
 	if maxFields <= 0 {
 		maxFields = 256
 	}
-	if len(src) > maxBytes {
-		return nil, ErrFrameTooLarge
-	}
 	encodedRIC, rest, err := readPrefixInt(src, 8)
 	if err != nil {
 		return nil, ErrQPACK
@@ -313,12 +310,11 @@ func EncodeFieldSection(fields []Field, maxBytes int) ([]byte, error) {
 			out, _ = appendPrefixInt(out, prefix, 4, uint64(staticName))
 			out = appendString(out, field.Value, 7)
 		} else {
-			prefix := byte(0x20) // 001, literal name, no Huffman coding
+			prefix := byte(0x20) // 001, literal name
 			if sensitiveQPACKField(name) {
 				prefix |= 0x10
 			}
-			out, _ = appendPrefixInt(out, prefix, 3, uint64(len(name)))
-			out = append(out, name...)
+			out = appendQPACKString(out, prefix, 3, name)
 			out = appendString(out, field.Value, 7)
 		}
 		if len(out) > maxBytes {
@@ -345,6 +341,25 @@ func addFieldSectionSize(total, maximum, nameLength, valueLength int) (int, bool
 		return total, false
 	}
 	return total + nameLength + valueLength + 32, true
+}
+
+func validateFieldSectionFields(fields []Field, maxBytes int) error {
+	if maxBytes <= 0 {
+		maxBytes = 64 << 10
+	}
+	total := 0
+	for _, field := range fields {
+		name := strings.ToLower(field.Name)
+		if !validQPACKName(name) || !validFieldValue(field.Value) {
+			return ErrQPACK
+		}
+		var ok bool
+		total, ok = addFieldSectionSize(total, maxBytes, len(name), len(field.Value))
+		if !ok {
+			return ErrFrameTooLarge
+		}
+	}
+	return nil
 }
 
 func readPrefixInt(src []byte, prefixBits uint8) (uint64, []byte, error) {
@@ -397,13 +412,19 @@ func readString(src []byte, prefixBits uint8, maxLen int) (string, []byte, error
 	}
 	huffman := src[0]&(1<<prefixBits) != 0
 	length, rest, err := readPrefixInt(src, prefixBits)
-	if err != nil || length > uint64(len(rest)) || maxLen < 0 || length > uint64(maxLen) {
+	if err != nil || length > uint64(len(rest)) || maxLen < 0 {
 		return "", src, ErrQPACK
 	}
 	encoded := rest[:int(length)]
 	rest = rest[int(length):]
 	if !huffman {
+		if len(encoded) > maxLen {
+			return "", src, ErrQPACK
+		}
 		return string(encoded), rest, nil
+	}
+	if length > maxHuffmanEncodedStringLength(maxLen) {
+		return "", src, ErrQPACK
 	}
 	decoded, err := hpack.HuffmanDecodeToString(encoded)
 	if err != nil || len(decoded) > maxLen {
@@ -412,9 +433,32 @@ func readString(src []byte, prefixBits uint8, maxLen int) (string, []byte, error
 	return decoded, rest, nil
 }
 
+func maxHuffmanEncodedStringLength(maxDecoded int) uint64 {
+	if maxDecoded < 0 {
+		return 0
+	}
+	decoded := uint64(maxDecoded)
+	if decoded > (quic.MaxVarint-32)/4 {
+		return quic.MaxVarint
+	}
+	return decoded*4 + 32
+}
+
 func appendString(dst []byte, value string, prefixBits uint8) []byte {
-	var err error
-	dst, err = appendPrefixInt(dst, 0, prefixBits, uint64(len(value)))
+	return appendQPACKString(dst, 0, prefixBits, value)
+}
+
+func appendQPACKString(dst []byte, first byte, prefixBits uint8, value string) []byte {
+	huffmanLen := hpack.HuffmanEncodeLength(value)
+	if huffmanLen < uint64(len(value)) {
+		var err error
+		dst, err = appendPrefixInt(dst, first|1<<prefixBits, prefixBits, huffmanLen)
+		if err != nil {
+			return dst
+		}
+		return hpack.AppendHuffmanString(dst, value)
+	}
+	dst, err := appendPrefixInt(dst, first, prefixBits, uint64(len(value)))
 	if err != nil {
 		return dst
 	}

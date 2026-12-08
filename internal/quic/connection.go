@@ -15,6 +15,7 @@ var (
 	ErrEncryptionLevel   = errors.New("quic: frame not permitted at encryption level")
 	ErrProtocolViolation = errors.New("quic: protocol violation")
 	ErrConnectionIDLimit = errors.New("quic: active connection ID limit exceeded")
+	ErrStatelessReset    = errors.New("quic: stateless reset received")
 )
 
 const (
@@ -136,6 +137,8 @@ type ConnectionCore struct {
 	sendStreams          map[uint64]*SendStream
 	peerCIDs             map[uint64]peerConnectionID
 	peerRetireTo         uint64
+	peerActiveCID        uint64
+	hasPeerActiveCID     bool
 	localCIDLimit        uint64
 	peerParameters       *TransportParameters
 	peerMaxBidi          uint64
@@ -166,6 +169,9 @@ type peerConnectionID struct {
 func NewConnectionCore(config ConnectionCoreConfig) (*ConnectionCore, error) {
 	if config.Version != Version1 && config.Version != Version2 || config.TLS == nil || config.ReceiveStreams == nil {
 		return nil, ErrConnectionState
+	}
+	if config.MaxDatagramSize < 0 || config.MaxDatagramSize > MaxUDPPayloadSize {
+		return nil, ErrMalformedPacket
 	}
 	localCIDLimit := config.ActiveConnectionIDLimit
 	if localCIDLimit == 0 {
@@ -277,7 +283,7 @@ func (c *ConnectionCore) InstallInitialKeys(originalDestinationCID []byte) error
 // Initial CRYPTO frames while preserving the Initial packet-number sequence.
 // The caller must validate the Retry integrity tag and connection IDs first.
 func (c *ConnectionCore) ApplyRetry(retrySourceCID []byte) error {
-	if c == nil || len(retrySourceCID) == 0 || len(retrySourceCID) > MaxConnectionIDLength {
+	if c == nil || len(retrySourceCID) > MaxConnectionIDLength {
 		return ErrMalformedPacket
 	}
 	c.mu.Lock()
@@ -292,7 +298,9 @@ func (c *ConnectionCore) ApplyRetry(retrySourceCID []byte) error {
 	}
 	c.readKeys[int(tls.QUICEncryptionLevelInitial)] = server
 	c.writeKeys[int(tls.QUICEncryptionLevelInitial)] = client
-	c.clientRetrySourceCID = append([]byte(nil), retrySourceCID...)
+	// Preserve presence separately from length: a valid Retry Source CID may
+	// be empty, and nil means that no Retry was received during validation.
+	c.clientRetrySourceCID = append([]byte{}, retrySourceCID...)
 	c.recovery[PacketNumberSpaceInitial].DiscardPackets()
 	c.cryptoQueues[int(tls.QUICEncryptionLevelInitial)].RequeueAll()
 	return nil
@@ -304,19 +312,40 @@ func (c *ConnectionCore) ApplyRetry(retrySourceCID []byte) error {
 // are returned without closing the connection; authenticated protocol errors
 // close it.
 func (c *ConnectionCore) ProcessDatagram(datagram []byte, receivedAt time.Time) (DatagramResult, []ConnectionEvent, error) {
+	return c.ProcessDatagramWithBuffers(datagram, receivedAt, nil, DatagramResult{})
+}
+
+// ProcessDatagramWithBuffer processes a datagram using caller-owned event
+// storage. A supplied buffer is cleared before use and must not be used
+// concurrently. The returned events remain valid until the caller clears or
+// reuses that storage. The core does not retain events.
+func (c *ConnectionCore) ProcessDatagramWithBuffer(datagram []byte, receivedAt time.Time, eventBuffer []ConnectionEvent) (DatagramResult, []ConnectionEvent, error) {
+	return c.ProcessDatagramWithBuffers(datagram, receivedAt, eventBuffer, DatagramResult{})
+}
+
+// ProcessDatagramWithBuffers additionally reuses caller-owned DatagramResult
+// slices. The result storage must not be shared concurrently and remains valid
+// until the caller clears or reuses it.
+func (c *ConnectionCore) ProcessDatagramWithBuffers(datagram []byte, receivedAt time.Time, eventBuffer []ConnectionEvent, resultBuffer DatagramResult) (DatagramResult, []ConnectionEvent, error) {
 	var result DatagramResult
 	if c == nil {
 		return result, nil, ErrConnectionState
+	}
+	if cap(eventBuffer) == 0 {
+		eventBuffer = make([]ConnectionEvent, 0, 8)
+	} else {
+		clear(eventBuffer[:cap(eventBuffer)])
+		eventBuffer = eventBuffer[:0]
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.started || c.closed != nil {
 		if c.closed != nil {
-			return result, nil, c.closed
+			return result, eventBuffer, c.closed
 		}
-		return result, nil, ErrConnectionState
+		return result, eventBuffer, ErrConnectionState
 	}
-	events := make([]ConnectionEvent, 0, 8)
+	events := eventBuffer
 	keyFor := func(header PacketHeader) (*PacketKey, PacketNumberSpaceKind) {
 		if c.closed != nil {
 			return nil, PacketNumberSpaceInitial
@@ -327,7 +356,7 @@ func (c *ConnectionCore) ProcessDatagram(datagram []byte, receivedAt time.Time) 
 		}
 		return c.readKeys[int(level)], space
 	}
-	result, err := c.processor.ProcessDatagram(datagram, receivedAt, keyFor, func(opened OpenedPacket, frames []Frame) error {
+	result, err := c.processor.ProcessDatagramWithBuffers(datagram, receivedAt, keyFor, func(opened OpenedPacket, frames []Frame) error {
 		level, space, ok := packetEncryptionLevel(opened.Header.Type)
 		if !ok {
 			return ErrMalformedPacket
@@ -338,6 +367,7 @@ func (c *ConnectionCore) ProcessDatagram(datagram []byte, receivedAt time.Time) 
 				if err := c.addPeerConnectionIDLocked(0, opened.Header.SourceConnectionID, nil); err != nil {
 					return err
 				}
+				c.peerActiveCID, c.hasPeerActiveCID = 0, true
 			} else if !bytes.Equal(c.peerInitialCID, opened.Header.SourceConnectionID) {
 				return ErrMalformedPacket
 			}
@@ -378,7 +408,7 @@ func (c *ConnectionCore) ProcessDatagram(datagram []byte, receivedAt time.Time) 
 			}
 		}
 		return nil
-	})
+	}, resultBuffer)
 	if err != nil {
 		if errors.Is(err, ErrAuthenticatedPacket) {
 			c.closed = err
@@ -483,7 +513,8 @@ func (c *ConnectionCore) applyFrameLocked(opened OpenedPacket, space PacketNumbe
 		*events = append(*events, copiedFrameEvent(frame))
 	case uint64(FrameAck), uint64(FrameAckECN):
 		appSpace := space == PacketNumberSpaceApplication
-		result, err := c.recovery[space].OnAck(frame, receivedAt, appSpace)
+		resetPTOBackoff := !(c.tls.isClient && space == PacketNumberSpaceInitial && !c.handshakeConfirmed)
+		result, err := c.recovery[space].onAck(frame, receivedAt, appSpace, resetPTOBackoff, c.handshakeConfirmed)
 		if err != nil {
 			return err
 		}
@@ -664,6 +695,105 @@ func (c *ConnectionCore) queuePeerCIDRetirementLocked(sequence uint64) error {
 	return err
 }
 
+// RotatePeerConnectionID selects the lowest-sequence unused peer connection
+// ID received so far and queues RETIRE_CONNECTION_ID for the previously active
+// ID. The caller must update its packet scheduler to the returned ID before
+// allowing another packet to be prepared. A false changed result means no
+// replacement is currently available.
+func (c *ConnectionCore) RotatePeerConnectionID() (sequence uint64, cid []byte, changed bool, err error) {
+	if c == nil {
+		return 0, nil, false, ErrConnectionState
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed != nil {
+		return 0, nil, false, c.closed
+	}
+	var next uint64
+	var found bool
+	for candidate := range c.peerCIDs {
+		if candidate < c.peerRetireTo || c.hasPeerActiveCID && candidate == c.peerActiveCID {
+			continue
+		}
+		if !found || candidate < next {
+			next, found = candidate, true
+		}
+	}
+	if !found {
+		return 0, nil, false, nil
+	}
+	if c.hasPeerActiveCID {
+		if _, stillActive := c.peerCIDs[c.peerActiveCID]; stillActive {
+			if err := c.queuePeerCIDRetirementLocked(c.peerActiveCID); err != nil {
+				return 0, nil, false, err
+			}
+			delete(c.peerCIDs, c.peerActiveCID)
+		}
+	}
+	entry := c.peerCIDs[next]
+	c.peerActiveCID, c.hasPeerActiveCID = next, true
+	return next, append([]byte(nil), entry.id...), true, nil
+}
+
+// AvailablePeerConnectionID returns the lowest-sequence peer connection ID
+// that can replace the active ID. It does not retire the current ID, allowing
+// path validation to complete before the old path's CID is discarded.
+func (c *ConnectionCore) AvailablePeerConnectionID() (sequence uint64, cid []byte, ok bool, err error) {
+	if c == nil {
+		return 0, nil, false, ErrConnectionState
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed != nil {
+		return 0, nil, false, c.closed
+	}
+	var next uint64
+	found := false
+	for candidate := range c.peerCIDs {
+		if candidate < c.peerRetireTo || c.hasPeerActiveCID && candidate == c.peerActiveCID {
+			continue
+		}
+		if !found || candidate < next {
+			next, found = candidate, true
+		}
+	}
+	if !found {
+		return 0, nil, false, nil
+	}
+	return next, append([]byte(nil), c.peerCIDs[next].id...), true, nil
+}
+
+// ActivatePeerConnectionID makes a previously selected peer CID active and
+// queues retirement of the old CID. Callers that validate a new path should
+// wait until validation succeeds before invoking this method.
+func (c *ConnectionCore) ActivatePeerConnectionID(sequence uint64) error {
+	if c == nil {
+		return ErrConnectionState
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed != nil {
+		return c.closed
+	}
+	_, ok := c.peerCIDs[sequence]
+	if !ok || sequence < c.peerRetireTo {
+		return ErrConnectionState
+	}
+	if c.hasPeerActiveCID && sequence == c.peerActiveCID {
+		return nil
+	}
+	if c.hasPeerActiveCID {
+		if _, stillActive := c.peerCIDs[c.peerActiveCID]; stillActive {
+			if err := c.queuePeerCIDRetirementLocked(c.peerActiveCID); err != nil {
+				return err
+			}
+			delete(c.peerCIDs, c.peerActiveCID)
+		}
+	}
+	c.peerActiveCID, c.hasPeerActiveCID = sequence, true
+	return nil
+}
+
 // ensurePeerBidirectionalSendStreamLocked creates the local send half when a
 // peer-initiated bidirectional stream is first observed. RESET_STREAM can be
 // that first frame just as STREAM can; the HTTP/3 layer still needs both halves
@@ -677,6 +807,25 @@ func (c *ConnectionCore) ensurePeerBidirectionalSendStreamLocked(streamID uint64
 	}
 	_, err := c.newSendStreamLocked(streamID, 0)
 	return err
+}
+
+// ResetRecoveryForPath abandons recovery measurements from the previous
+// network path and makes outstanding reliable application data eligible for
+// retransmission. It is called only after a path change has been initiated or
+// validated by the endpoint.
+func (c *ConnectionCore) ResetRecoveryForPath() error {
+	if c == nil {
+		return ErrConnectionState
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed != nil || !c.ready {
+		return ErrConnectionState
+	}
+	c.appQueue.RequeueAll()
+	c.cryptoQueues[int(tls.QUICEncryptionLevelApplication)].RequeueAll()
+	c.recovery[PacketNumberSpaceApplication].ResetPathState(DefaultMaxDatagramSize)
+	return nil
 }
 
 func (c *ConnectionCore) applyRecoveryLocked(space PacketNumberSpaceKind, result RecoveryResult) {
@@ -706,6 +855,9 @@ func (c *ConnectionCore) nextLossDetectionTimeoutLocked() (time.Time, LossDetect
 		}
 		deadline, kind, ok := c.recovery[space].NextTimeout(space == PacketNumberSpaceApplication)
 		if !ok {
+			continue
+		}
+		if space == PacketNumberSpaceApplication && kind == RecoveryTimeoutPTO && !c.handshakeConfirmed {
 			continue
 		}
 		if kind == RecoveryTimeoutLoss {
@@ -957,6 +1109,11 @@ func (c *ConnectionCore) RegisterSendStream(streamID uint64, maxFramePayload int
 	if streamID > MaxVarint {
 		return nil, ErrStreamState
 	}
+	if streamID&1 != c.localInitiator && streamID&2 != 0 {
+		// A peer-initiated unidirectional stream has no send half at this
+		// endpoint. Only locally initiated unidirectional streams are writable.
+		return nil, ErrStreamState
+	}
 	if streamID&1 == c.localInitiator {
 		count := (streamID >> 2) + 1
 		if streamID&2 != 0 {
@@ -966,10 +1123,16 @@ func (c *ConnectionCore) RegisterSendStream(streamID uint64, maxFramePayload int
 			if count > c.nextUni {
 				c.nextUni = count
 			}
-		} else if count > c.peerMaxBidi {
-			return nil, ErrStreamLimit
-		} else if count > c.nextBidi {
-			c.nextBidi = count
+		} else {
+			if count > c.peerMaxBidi {
+				return nil, ErrStreamLimit
+			}
+			if _, exists := c.streams.Stream(streamID); !exists {
+				return nil, ErrStreamState
+			}
+			if count > c.nextBidi {
+				c.nextBidi = count
+			}
 		}
 	} else if streamID&2 == 0 {
 		if _, exists := c.streams.Stream(streamID); !exists {
@@ -1275,11 +1438,49 @@ func (c *ConnectionCore) AckSnapshot(space PacketNumberSpaceKind, now time.Time,
 	if !packetSpace.ShouldAck() {
 		return nil, packetSpace.AckGeneration(), false, nil
 	}
-	wire, err := packetSpace.AppendAck(nil, now, exponent, nil)
+	wire, err := packetSpace.AppendAck(nil, now, exponent, packetSpace.ECN())
 	if err != nil {
 		return nil, 0, false, err
 	}
 	return wire, packetSpace.AckGeneration(), true, nil
+}
+
+// ResetPathRecovery resets RTT, cwnd, and PTO state after migrating to a new
+// network path (RFC 9000 §9.4).
+func (c *ConnectionCore) ResetPathRecovery() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.recovery[PacketNumberSpaceApplication].ResetPath()
+	c.mu.Unlock()
+}
+
+// RecordECN records a received IP ECN codepoint (ECT(0)=2, ECT(1)=1, CE=3)
+// for the given packet-number space so subsequent ACKs emit ACK_ECN frames.
+func (c *ConnectionCore) RecordECN(space PacketNumberSpaceKind, codepoint uint8) {
+	if c == nil || space > PacketNumberSpaceApplication || codepoint&0x03 == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.processor.PacketNumberSpace(space).RecordECN(codepoint)
+	c.mu.Unlock()
+}
+
+// ECNMarkingEnabled reports whether the application packet-number space still
+// accepts ECN feedback and may send ECT-marked packets.
+func (c *ConnectionCore) ECNMarkingEnabled() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, recovery := range c.recovery {
+		if !recovery.ECNMarkingEnabled() {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *ConnectionCore) AckSent(space PacketNumberSpaceKind) {
@@ -1595,6 +1796,43 @@ func (c *ConnectionCore) CloseWithError(application bool, code, frameType uint64
 	c.drainDeadline = now.Add(c.minimumIdleTimeoutLocked())
 	c.streams.Close(c.closed)
 	return append([]byte(nil), frame...), nil
+}
+
+// CheckStatelessReset inspects a short-header datagram that failed packet
+// protection against the peer's transport-parameter stateless reset token and
+// all active NEW_CONNECTION_ID reset tokens. On match it transitions the
+// connection into Draining with ErrStatelessReset.
+func (c *ConnectionCore) CheckStatelessReset(datagram []byte) bool {
+	if c == nil || len(datagram) < 21 || datagram[0]&0x80 != 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed != nil {
+		return errors.Is(c.closed, ErrStatelessReset)
+	}
+	matched := false
+	if c.peerParameters != nil && len(c.peerParameters.StatelessResetToken) == 16 {
+		if IsStatelessReset(datagram, c.peerParameters.StatelessResetToken) {
+			matched = true
+		}
+	}
+	if !matched {
+		for _, pcid := range c.peerCIDs {
+			if pcid.hasToken && IsStatelessReset(datagram, pcid.token[:]) {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		return false
+	}
+	c.closed = ErrStatelessReset
+	c.state = ConnectionStateDraining
+	c.drainDeadline = time.Now().Add(c.minimumIdleTimeoutLocked())
+	c.streams.Close(ErrStatelessReset)
+	return true
 }
 
 // DrainExpired reports whether the closing/draining period has elapsed.

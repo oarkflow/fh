@@ -33,6 +33,13 @@ type HTTP3Options struct {
 	ShutdownTimeout             time.Duration
 }
 
+// HTTP3ExtendedConnectProtocol reports the protocol token on an Extended
+// CONNECT request handled by an HTTP/3 server. The boolean is false for
+// ordinary requests and classic CONNECT.
+func HTTP3ExtendedConnectProtocol(request *http.Request) (string, bool) {
+	return http3.ExtendedConnectProtocol(request)
+}
+
 type h3Response struct {
 	w      http.ResponseWriter
 	method string

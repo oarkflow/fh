@@ -44,6 +44,7 @@ type ServerConfig struct {
 	MaxHandshakesPerIPPerSecond int
 	RequireRetry                bool // Validate client addresses statelessly before allocating connection state.
 	EnableActiveMigration       bool // Allow PATH_CHALLENGE-validated connection migration.
+	EnableConnectProtocol       bool // Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL for extended CONNECT tunnels.
 	MaxConcurrentRequests       int
 	MaxBufferedConnection       int
 	MaxTrackedStreams           int
@@ -57,8 +58,10 @@ type ipRateEntry struct {
 // Server serves HTTP/3 on a PacketConn. It owns connection admission and UDP
 // demultiplexing; each connection has a serialized QUIC event loop.
 type Server struct {
-	conn net.PacketConn
-	cfg  ServerConfig
+	conn         net.PacketConn
+	writeSock    *ecnSocket
+	cfg          ServerConfig
+	datagramPool sync.Pool
 
 	mu              sync.Mutex
 	byCID           map[string]*serverConnection
@@ -116,13 +119,16 @@ func (s *Server) Stats() ServerStats {
 type serverDatagram struct {
 	data []byte
 	addr net.Addr
+	ecn  uint8
 }
 
 type serverConnection struct {
-	server *Server
-	core   *quic.ConnectionCore
-	sched  *quic.PacketScheduler
-	h3     *ServerConn
+	server        *Server
+	core          *quic.ConnectionCore
+	sched         *quic.PacketScheduler
+	h3            *ServerConn
+	eventScratch  []quic.ConnectionEvent
+	resultScratch quic.DatagramResult
 
 	serverCID               []byte
 	localCIDs               map[uint64][]byte
@@ -150,6 +156,17 @@ type serverConnection struct {
 	sentSinceReceive bool
 	startedHTTP      bool
 	stopOnce         sync.Once
+}
+
+func (c *serverConnection) writeDatagram(datagram []byte, addr net.Addr) (int, uint8, error) {
+	if c == nil || c.server == nil || c.server.writeSock == nil {
+		return 0, 0, ErrServerConfig
+	}
+	codepoint := uint8(0)
+	if c.core != nil && c.core.ECNMarkingEnabled() {
+		codepoint = 0x02
+	}
+	return c.server.writeSock.WriteToECN(datagram, addr, codepoint)
 }
 
 // NewServer creates an HTTP/3 server around a UDP-capable PacketConn.
@@ -197,12 +214,14 @@ func NewServer(conn net.PacketConn, config ServerConfig) (*Server, error) {
 		config.Handler = http.DefaultServeMux
 	}
 	server := &Server{
-		conn:    conn,
-		cfg:     config,
-		byCID:   make(map[string]*serverConnection),
-		active:  make(map[*serverConnection]struct{}),
-		ipRates: make(map[string]ipRateEntry),
+		conn:      conn,
+		writeSock: newECNSocket(conn),
+		cfg:       config,
+		byCID:     make(map[string]*serverConnection),
+		active:    make(map[*serverConnection]struct{}),
+		ipRates:   make(map[string]ipRateEntry),
 	}
+	server.datagramPool.New = func() any { return make([]byte, config.MaxPacketSize) }
 	if _, err := rand.Read(server.retryKey[:]); err != nil {
 		return nil, err
 	}
@@ -261,9 +280,10 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	}()
 	defer close(serveDone)
-	buffer := make([]byte, quic.MaxUDPPayloadSize+1)
+	ecnSock := s.writeSock
+	buffer := make([]byte, s.cfg.MaxPacketSize+1)
 	for {
-		n, addr, err := s.conn.ReadFrom(buffer)
+		n, addr, ecn, err := ecnSock.ReadFrom(buffer)
 		if err != nil {
 			s.mu.Lock()
 			wasClosed := s.closing
@@ -280,8 +300,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		if n == 0 || n > s.cfg.MaxPacketSize {
 			continue
 		}
-		packet := append([]byte(nil), buffer[:n]...)
-		s.dispatch(serverDatagram{data: packet, addr: addr})
+		s.dispatch(serverDatagram{data: buffer[:n], addr: addr, ecn: ecn})
 	}
 }
 
@@ -395,17 +414,49 @@ func (s *Server) dispatch(packet serverDatagram) {
 		}
 	}
 	if conn != nil {
-		if s.queuedDatagrams.Load() < int64(s.cfg.MaxGlobalQueuedDatagrams) &&
-			s.queuedBytes.Load()+int64(len(packet.data)) <= s.cfg.MaxServerBufferedBytes {
+		datagramBytes := int64(len(packet.data))
+		queuedBytes := s.queuedBytes.Load()
+		if len(conn.incoming) < cap(conn.incoming) &&
+			s.queuedDatagrams.Load() < int64(s.cfg.MaxGlobalQueuedDatagrams) &&
+			datagramBytes <= s.cfg.MaxServerBufferedBytes &&
+			queuedBytes <= s.cfg.MaxServerBufferedBytes-datagramBytes {
+			// Reserve before publishing the datagram to the actor; it can receive
+			// and release the reservation immediately after the channel send.
+			s.queuedDatagrams.Add(1)
+			s.queuedBytes.Add(datagramBytes)
+			queuedPacket := packet
+			queuedPacket.data = s.cloneDatagram(packet.data)
 			select {
-			case conn.incoming <- packet:
-				s.queuedDatagrams.Add(1)
-				s.queuedBytes.Add(int64(len(packet.data)))
+			case conn.incoming <- queuedPacket:
 			default:
+				s.queuedDatagrams.Add(-1)
+				s.queuedBytes.Add(-datagramBytes)
+				s.releaseDatagram(queuedPacket.data)
 			}
 		}
 	}
 	s.mu.Unlock()
+}
+
+// cloneDatagram transfers packet ownership into reusable server storage.
+func (s *Server) cloneDatagram(data []byte) []byte {
+	buffer := s.datagramPool.Get().([]byte)
+	if cap(buffer) < len(data) {
+		buffer = make([]byte, len(data))
+	}
+	buffer = buffer[:len(data)]
+	copy(buffer, data)
+	return buffer
+}
+
+func (s *Server) releaseDatagram(data []byte) {
+	if data == nil {
+		return
+	}
+	// The unused tail is already clear: New returns zeroed storage, and every
+	// prior owner cleared all bytes it wrote before returning the full buffer.
+	clear(data)
+	s.datagramPool.Put(data[:cap(data)])
 }
 
 func (s *Server) allowHandshakeIPLocked(addr net.Addr, now time.Time) bool {
@@ -462,17 +513,23 @@ func (s *Server) newConnectionLocked(header quic.PacketHeader, first serverDatag
 			}
 			return nil
 		}
-		var peerCID []byte
-		var ok bool
-		originalCID, retryCID, peerCID, ok = s.decodeRetryToken(header.Token, first.addr, header.Version)
-		if !ok || !hmac.Equal(retryCID, header.DestinationConnectionID) ||
-			!hmac.Equal(peerCID, header.SourceConnectionID) {
-			return nil
+		if s.validateNewToken(header.Token, first.addr) {
+			// Valid NEW_TOKEN bypasses Retry round-trip.
+			retryCID = nil
+		} else {
+			var peerCID []byte
+			var ok bool
+			originalCID, retryCID, peerCID, ok = s.decodeRetryToken(header.Token, first.addr, header.Version)
+			if !ok || !hmac.Equal(retryCID, header.DestinationConnectionID) ||
+				!hmac.Equal(peerCID, header.SourceConnectionID) {
+				return nil
+			}
 		}
 	} else if len(header.Token) != 0 {
-		// Tokens are accepted only when this server can authenticate a Retry
-		// token. NEW_TOKEN resumption tokens are not implemented yet.
-		return nil
+		// Accept valid NEW_TOKEN address-validation tokens issued by this server.
+		if !s.validateNewToken(header.Token, first.addr) {
+			return nil
+		}
 	}
 	localCID := make([]byte, serverCIDLength)
 	for attempts := 0; attempts < 4; attempts++ {
@@ -555,11 +612,12 @@ func (s *Server) newConnectionLocked(header quic.PacketHeader, first serverDatag
 		peerCID:   append([]byte(nil), header.SourceConnectionID...), remote: first.addr,
 		incoming: make(chan serverDatagram, s.cfg.MaxQueuedDatagrams), wake: make(chan struct{}, 1), done: make(chan struct{}),
 		protocolErr: make(chan error, 1),
-		validated:   len(retryCID) != 0, lastActivity: time.Now(),
+		validated:   len(retryCID) != 0 || len(header.Token) != 0, lastActivity: time.Now(),
 	}
 	h3, err := NewServerConn(core, ServerConnConfig{
 		Handler: s.cfg.Handler, MaxConcurrentRequests: s.cfg.MaxConcurrentRequests,
-		RemoteAddr: first.addr.String(),
+		EnableConnectProtocol: s.cfg.EnableConnectProtocol,
+		RemoteAddr:            first.addr.String(),
 		OnWriteReady: func() {
 			select {
 			case conn.wake <- struct{}{}:
@@ -720,6 +778,7 @@ func (c *serverConnection) run() {
 			case pkt := <-c.incoming:
 				c.server.queuedDatagrams.Add(-1)
 				c.server.queuedBytes.Add(-int64(len(pkt.data)))
+				c.server.releaseDatagram(pkt.data)
 			default:
 				return
 			}
@@ -773,48 +832,7 @@ func (c *serverConnection) run() {
 			}
 			return
 		case packet := <-c.incoming:
-			c.server.queuedDatagrams.Add(-1)
-			c.server.queuedBytes.Add(-int64(len(packet.data)))
-			candidatePath := packet.addr.String() != c.remote.String()
-			if candidatePath {
-				if !c.server.cfg.EnableActiveMigration || !c.validated {
-					continue
-				}
-			} else {
-				c.received += int64(len(packet.data))
-			}
-			result, events, processErr := c.core.ProcessDatagram(packet.data, time.Now())
-			if result.AuthenticatedPackets != 0 {
-				c.lastActivity = time.Now()
-				c.sentSinceReceive = false
-				if candidatePath {
-					c.initiatePathChallenge(packet.addr, int64(len(packet.data)))
-				}
-			}
-			if result.AuthenticatedPackets != 0 {
-				for _, packetType := range result.AuthenticatedTypes {
-					if packetType == quic.PacketHandshake || packetType == quic.PacketShortHeader {
-						c.validated = true
-						break
-					}
-				}
-			}
-			if errors.Is(processErr, quic.ErrAuthenticatedPacket) {
-				c.enterClosing(false, quic.TransportErrorCodeFor(processErr), processErr.Error(), timer)
-				return
-			}
-			if c.core.State() == quic.ConnectionStateDraining {
-				c.drainLoop(timer)
-				return
-			}
-			if c.core.CloseError() != nil {
-				return
-			}
-			if procErr := c.processEvents(events, packet.addr); procErr != nil {
-				c.enterClosing(true, ErrorCodeFor(procErr), procErr.Error(), timer)
-				return
-			}
-			if c.flush() != nil {
+			if !c.processQueuedDatagram(packet, timer) {
 				return
 			}
 		case <-c.wake:
@@ -863,6 +881,85 @@ func (c *serverConnection) run() {
 	}
 }
 
+func (c *serverConnection) processQueuedDatagram(packet serverDatagram, timer *time.Timer) bool {
+	defer c.server.releaseDatagram(packet.data)
+	c.server.queuedDatagrams.Add(-1)
+	c.server.queuedBytes.Add(-int64(len(packet.data)))
+	candidatePath := !samePacketAddr(packet.addr, c.remote)
+	if candidatePath {
+		if !c.server.cfg.EnableActiveMigration || !c.validated {
+			return true
+		}
+	} else {
+		c.received += int64(len(packet.data))
+	}
+	return c.processIncomingPacket(packet, candidatePath, timer)
+}
+
+func (c *serverConnection) processIncomingPacket(packet serverDatagram, candidatePath bool, timer *time.Timer) bool {
+	previousEvents := c.eventScratch
+	previousResult := c.resultScratch
+	result, events, processErr := c.core.ProcessDatagramWithBuffers(packet.data, time.Now(), previousEvents, previousResult)
+	c.eventScratch = events
+	c.resultScratch = result
+	defer func() {
+		clear(events)
+		if cap(events) <= maxReusableConnectionEvents {
+			c.eventScratch = events[:0]
+		} else {
+			c.eventScratch = previousEvents[:0]
+		}
+		c.resultScratch = reusableDatagramResult(c.resultScratch, previousResult)
+	}()
+	if packet.ecn != 0 && result.AuthenticatedPackets != 0 {
+		for _, pt := range result.AuthenticatedTypes {
+			switch pt {
+			case quic.PacketInitial:
+				c.core.RecordECN(quic.PacketNumberSpaceInitial, packet.ecn)
+			case quic.PacketHandshake:
+				c.core.RecordECN(quic.PacketNumberSpaceHandshake, packet.ecn)
+			case quic.PacketShortHeader:
+				c.core.RecordECN(quic.PacketNumberSpaceApplication, packet.ecn)
+			}
+		}
+	}
+	if result.AuthenticatedPackets == 0 && len(packet.data) > 0 && packet.data[0]&0x80 == 0 && c.core.CheckStatelessReset(packet.data) {
+		c.drainLoop(timer)
+		return false
+	}
+	if result.AuthenticatedPackets != 0 {
+		c.lastActivity = time.Now()
+		c.sentSinceReceive = false
+		if candidatePath {
+			c.initiatePathChallenge(packet.addr, int64(len(packet.data)))
+		}
+	}
+	if result.AuthenticatedPackets != 0 {
+		for _, packetType := range result.AuthenticatedTypes {
+			if packetType == quic.PacketHandshake || packetType == quic.PacketShortHeader {
+				c.validated = true
+				break
+			}
+		}
+	}
+	if errors.Is(processErr, quic.ErrAuthenticatedPacket) {
+		c.enterClosing(false, quic.TransportErrorCodeFor(processErr), processErr.Error(), timer)
+		return false
+	}
+	if c.core.State() == quic.ConnectionStateDraining {
+		c.drainLoop(timer)
+		return false
+	}
+	if c.core.CloseError() != nil {
+		return false
+	}
+	if procErr := c.processEvents(events, packet.addr); procErr != nil {
+		c.enterClosing(true, ErrorCodeFor(procErr), procErr.Error(), timer)
+		return false
+	}
+	return c.flush() == nil
+}
+
 func (c *serverConnection) processEvents(events []quic.ConnectionEvent, source net.Addr) error {
 	for _, event := range events {
 		if event.Kind == quic.ConnectionReady && !c.startedHTTP {
@@ -873,6 +970,10 @@ func (c *serverConnection) processEvents(events []quic.ConnectionEvent, source n
 			c.startedHTTP = true
 			c.server.handshakesOK.Add(1)
 			c.issueSpareCID()
+			c.issueNewToken()
+		}
+		if event.Kind == quic.ConnectionRecovery {
+			c.sched.OnRecovery(event.Recovery)
 		}
 		if event.Kind == quic.ConnectionFrameReceived {
 			switch event.Frame.Type {
@@ -891,8 +992,12 @@ func (c *serverConnection) processEvents(events []quic.ConnectionEvent, source n
 				if c.hasPendingMigration && source != nil && c.pendingMigrationAddr != nil &&
 					source.String() == c.pendingMigrationAddr.String() && len(event.Frame.Data) == 8 &&
 					hmac.Equal(event.Frame.Data, c.pendingMigrationChallenge[:]) {
+					if err := c.core.ResetRecoveryForPath(); err != nil {
+						return err
+					}
 					c.remote = c.pendingMigrationAddr
 					c.clearPendingMigration()
+					c.sched.ResetPLPMTUD()
 				}
 			case uint64(quic.FramePathChallenge):
 				if source != nil && len(event.Frame.Data) == 8 {
@@ -911,6 +1016,36 @@ func (c *serverConnection) processEvents(events []quic.ConnectionEvent, source n
 		return c.h3.HandleConnectionEvents(events)
 	}
 	return nil
+}
+
+func clientIPBytes(addr net.Addr) []byte {
+	if addr == nil {
+		return nil
+	}
+	host := addr.String()
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return []byte(host)
+}
+
+func (s *Server) validateNewToken(token []byte, addr net.Addr) bool {
+	if len(token) < 2 || token[0] != 'N' || token[1] != 'T' {
+		return false
+	}
+	_, err := quic.OpenRetryToken(s.retryKey[:], token[2:], clientIPBytes(addr), []byte("new-token"), time.Now(), retryTokenLifetime)
+	return err == nil
+}
+
+func (c *serverConnection) issueNewToken() {
+	sealed, err := quic.SealRetryToken(c.server.retryKey[:], clientIPBytes(c.remote), []byte("new-token"), []byte("new-token"), time.Now())
+	if err != nil {
+		return
+	}
+	token := append([]byte{'N', 'T'}, sealed...)
+	if wire, err := quic.AppendNewTokenFrame(nil, token); err == nil {
+		_, _ = c.core.ApplicationQueue().Enqueue(wire)
+	}
 }
 
 func (c *serverConnection) issueSpareCID() {
@@ -1002,6 +1137,10 @@ func (c *serverConnection) sendPendingMigrationChallenge() {
 	}
 	sentBefore := c.pendingMigrationSent
 	if err := c.sendPathPacketTo(c.pendingMigrationAddr, wire); err != nil || c.pendingMigrationSent == sentBefore {
+		// The packet may be blocked by congestion control or the path's
+		// anti-amplification budget. Arm a retry even when nothing was sent;
+		// otherwise a quiet candidate path can remain pending forever.
+		c.pendingMigrationDeadline = time.Now().Add(c.core.ProbeTimeout())
 		return
 	}
 	c.pendingMigrationAttempts++
@@ -1026,21 +1165,21 @@ func (c *serverConnection) sendPathPacketTo(addr net.Addr, wire []byte) error {
 	if err != nil || !ok {
 		return err
 	}
-	candidatePath := addr != nil && addr.String() != c.remote.String()
+	candidatePath := addr != nil && !samePacketAddr(addr, c.remote)
 	if candidatePath && (!c.hasPendingMigration || c.pendingMigrationAddr == nil ||
 		c.pendingMigrationAddr.String() != addr.String() ||
 		c.pendingMigrationSent+int64(len(prepared.Datagram)) > 3*c.pendingMigrationReceived) {
 		return c.sched.AbandonUnsent(prepared)
 	}
-	n, err := c.server.conn.WriteTo(prepared.Datagram, addr)
+	n, ecn, err := c.writeDatagram(prepared.Datagram, addr)
 	if err != nil || n != len(prepared.Datagram) {
-		_ = c.sched.Abandon(prepared)
+		_ = c.sched.AbandonWithECN(prepared, ecn)
 		if err == nil {
 			err = io.ErrShortWrite
 		}
 		return err
 	}
-	if err := c.sched.Commit(prepared, time.Now()); err != nil {
+	if err := c.sched.CommitWithECN(prepared, time.Now(), ecn); err != nil {
 		return err
 	}
 	if candidatePath {
@@ -1113,6 +1252,17 @@ func (c *serverConnection) flush() error {
 			return err
 		}
 		if !ok {
+			if c.startedHTTP && c.validated {
+				probe, pok, perr := c.sched.PrepareMTUProbe(time.Now())
+				if perr != nil {
+					return perr
+				}
+				if pok {
+					if sendErr := c.sendPrepared(probe); sendErr != nil && !errors.Is(sendErr, errAmplificationBlocked) {
+						return sendErr
+					}
+				}
+			}
 			return nil
 		}
 		if prepared.AckEliciting() && c.core.PacingDelay(time.Now()) > 0 {
@@ -1139,13 +1289,13 @@ func (c *serverConnection) sendPrepared(prepared *quic.PreparedPacket) error {
 		}
 		return errAmplificationBlocked
 	}
-	n, err := c.server.conn.WriteTo(prepared.Datagram, c.remote)
+	n, ecn, err := c.writeDatagram(prepared.Datagram, c.remote)
 	if err != nil {
-		_ = c.sched.Abandon(prepared)
+		_ = c.sched.AbandonWithECN(prepared, ecn)
 		return err
 	}
 	if n != len(prepared.Datagram) {
-		_ = c.sched.Abandon(prepared)
+		_ = c.sched.AbandonWithECN(prepared, ecn)
 		return io.ErrShortWrite
 	}
 	c.sent += int64(n)
@@ -1153,7 +1303,7 @@ func (c *serverConnection) sendPrepared(prepared *quic.PreparedPacket) error {
 		c.lastActivity = time.Now()
 		c.sentSinceReceive = true
 	}
-	return c.sched.Commit(prepared, time.Now())
+	return c.sched.CommitWithECN(prepared, time.Now(), ecn)
 }
 
 func (c *serverConnection) effectiveIdleTimeout() time.Duration {

@@ -34,6 +34,8 @@ type PacketNumberSpace struct {
 	replay     [packetReplayWords]uint64
 	ackReplay  [packetReplayWords]uint64
 	acks       AckTracker
+	ecnCounts  [3]uint64
+	hasECN     bool
 }
 
 func NewPacketNumberSpace(kind PacketNumberSpaceKind) *PacketNumberSpace {
@@ -187,4 +189,33 @@ func (s *PacketNumberSpace) AckGeneration() uint64 {
 
 func (s *PacketNumberSpace) AckSentIfGeneration(generation uint64) bool {
 	return s != nil && s.acks.ConsumeIfGeneration(generation)
+}
+
+// RecordECN increments the ECN counter for a received IP ECN codepoint
+// (0x02=ECT(0), 0x01=ECT(1), 0x03=CE).
+func (s *PacketNumberSpace) RecordECN(codepoint uint8) {
+	if s == nil {
+		return
+	}
+	switch codepoint & 0x03 {
+	case 0x02:
+		s.ecnCounts[0]++
+		s.hasECN = true
+	case 0x01:
+		s.ecnCounts[1]++
+		s.hasECN = true
+	case 0x03:
+		s.ecnCounts[2]++
+		s.hasECN = true
+	}
+}
+
+// ECN returns the accumulated ECN counters when any ECN-marked packet has been
+// recorded, or nil otherwise.
+func (s *PacketNumberSpace) ECN() *[3]uint64 {
+	if s == nil || !s.hasECN {
+		return nil
+	}
+	cp := s.ecnCounts
+	return &cp
 }

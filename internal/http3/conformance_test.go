@@ -1,8 +1,10 @@
 package http3
 
 import (
+	"net"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func TestHTTP3RequestHeadValidation(t *testing.T) {
@@ -119,5 +121,44 @@ func BenchmarkQPACKRoundTrip(b *testing.B) {
 		if _, err := DecodeFieldSection(enc, 16<<10, 64); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+type mockECNPacketConn struct {
+	lastWriteECN uint8
+	readECN      uint8
+}
+
+func (m *mockECNPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	return copy(p, "hi"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}, nil
+}
+func (m *mockECNPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (m *mockECNPacketConn) Close() error                              { return nil }
+func (m *mockECNPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
+}
+func (m *mockECNPacketConn) SetDeadline(time.Time) error      { return nil }
+func (m *mockECNPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (m *mockECNPacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (m *mockECNPacketConn) ReadFromECN(p []byte) (int, net.Addr, uint8, error) {
+	n, addr, err := m.ReadFrom(p)
+	return n, addr, m.readECN, err
+}
+func (m *mockECNPacketConn) WriteToECN(p []byte, _ net.Addr, ecn uint8) (int, uint8, error) {
+	m.lastWriteECN = ecn
+	return len(p), ecn, nil
+}
+
+func TestECNSocketCustomPacketConn(t *testing.T) {
+	mock := &mockECNPacketConn{readECN: 0x03}
+	sock := newECNSocket(mock)
+	n, writtenECN, err := sock.WriteToECN([]byte("ping"), mock.LocalAddr(), 0x02)
+	if err != nil || n != 4 || writtenECN != 0x02 || mock.lastWriteECN != 0x02 {
+		t.Fatalf("unexpected WriteToECN result: n=%d written=%d last=%d err=%v", n, writtenECN, mock.lastWriteECN, err)
+	}
+	buf := make([]byte, 16)
+	rn, _, gotECN, err := sock.ReadFrom(buf)
+	if err != nil || rn != 2 || gotECN != 0x03 {
+		t.Fatalf("unexpected ReadFrom result: n=%d ecn=%d err=%v", rn, gotECN, err)
 	}
 }

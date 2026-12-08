@@ -381,8 +381,7 @@ func (e *QPACKEncoder) insertInstructionLocked(field Field) ([]byte, bool) {
 	if staticName >= 0 {
 		instruction, _ = appendPrefixInt(instruction, 0xc0, 6, uint64(staticName))
 	} else {
-		instruction, _ = appendPrefixInt(instruction, 0x40, 5, uint64(len(field.Name)))
-		instruction = append(instruction, field.Name...)
+		instruction = appendQPACKString(instruction, 0x40, 5, field.Name)
 	}
 	instruction = appendString(instruction, field.Value, 7)
 	if e.head > 0 && (e.head >= len(e.entries)-e.head || len(e.entries) == cap(e.entries)) {
@@ -445,27 +444,42 @@ func (d *QPACKDecoder) FeedEncoderStream(data []byte) (uint64, error) {
 	if len(data) != 0 && d.maxCapacity == 0 {
 		return 0, ErrQPACKEncoderStream
 	}
-	maxBuffered := int(d.maxCapacity) + (64 << 10)
-	if len(data) > maxBuffered-len(d.buffer) {
-		return 0, ErrQPACKEncoderStream
-	}
-	d.buffer = append(d.buffer, data...)
+	// A valid Huffman string can use up to 30 encoded bits per decoded byte.
+	// Four times the dynamic capacity plus instruction overhead bounds one
+	// complete insertion while still accepting the full QPACK string grammar.
+	maxBuffered := int(d.maxCapacity)*4 + (64 << 10)
 	var inserted uint64
-	for len(d.buffer) != 0 {
-		consumed, didInsert, complete, err := d.applyEncoderInstructionLocked(d.buffer)
-		if err != nil {
-			return inserted, errors.Join(ErrQPACKEncoderStream, err)
+	for len(data) != 0 {
+		room := maxBuffered - len(d.buffer)
+		if room <= 0 {
+			return inserted, ErrQPACKEncoderStream
 		}
-		if !complete {
-			break
+		chunk := len(data)
+		if chunk > room {
+			chunk = room
 		}
-		d.buffer = d.buffer[consumed:]
-		if didInsert {
-			inserted++
+		d.buffer = append(d.buffer, data[:chunk]...)
+		data = data[chunk:]
+		for len(d.buffer) != 0 {
+			consumed, didInsert, complete, err := d.applyEncoderInstructionLocked(d.buffer)
+			if err != nil {
+				return inserted, errors.Join(ErrQPACKEncoderStream, err)
+			}
+			if !complete {
+				break
+			}
+			d.buffer = d.buffer[consumed:]
+			if didInsert {
+				inserted++
+			}
 		}
 	}
 	if len(d.buffer) == 0 {
-		d.buffer = d.buffer[:0]
+		d.buffer = nil
+	} else if cap(d.buffer)-len(d.buffer) > 64<<10 {
+		// A large consumed prefix can otherwise remain reachable through a small
+		// partial instruction at the tail of the buffer.
+		d.buffer = append([]byte(nil), d.buffer...)
 	}
 	return inserted, nil
 }
@@ -703,7 +717,7 @@ func qpackReadString(src []byte, prefixBits uint8, maxDecoded int) (string, []by
 	if err != nil || !complete {
 		return "", src, complete, err
 	}
-	if maxDecoded < 0 || length > uint64(len(rest)) && length > uint64(maxDecoded)*2+32 {
+	if maxDecoded < 0 || length > uint64(len(rest)) && length > maxHuffmanEncodedStringLength(maxDecoded) {
 		return "", src, true, ErrQPACK
 	}
 	if length > uint64(len(rest)) {

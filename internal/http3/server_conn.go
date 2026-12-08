@@ -19,6 +19,7 @@ import (
 var (
 	ErrHTTP3Connection       = errors.New("http3: connection error")
 	ErrHTTP3StreamCreation   = errors.New("http3: peer created a forbidden stream")
+	ErrMalformedResponse     = errors.New("http3: malformed response")
 	ErrResponseContentLength = errors.New("http3: response content length mismatch")
 	ErrCriticalStream        = errors.New("http3: critical stream closed")
 	ErrDuplicateControl      = errors.New("http3: duplicate critical stream")
@@ -103,11 +104,17 @@ func ErrorCodeFor(err error) uint64 {
 		return ErrorID
 	case errors.Is(err, ErrMalformedFrame):
 		return ErrorFrame
+	case errors.Is(err, ErrFrameLimit):
+		return ErrorExcessiveLoad
 	case errors.Is(err, ErrUnexpectedFrame), errors.Is(err, ErrRequestStreamState):
 		return ErrorFrameUnexpected
 	case errors.Is(err, ErrControlStream):
 		return ErrorFrame
 	case errors.Is(err, ErrMalformedRequest):
+		return ErrorMessage
+	case errors.Is(err, ErrMalformedResponse):
+		return ErrorMessage
+	case errors.Is(err, ErrResponseContentLength):
 		return ErrorMessage
 	default:
 		return ErrorInternal
@@ -239,6 +246,7 @@ func (c *ServerConn) HandleIncomingStream(streamID uint64, receive *quic.RecvStr
 			if c.core.RetireStream(streamID) {
 				c.mu.Lock()
 				delete(c.seenStreams, streamID)
+				delete(c.activeStreams, streamID)
 				c.mu.Unlock()
 				c.queueFlowControl()
 			}
@@ -252,6 +260,24 @@ func (c *ServerConn) HandleIncomingStream(streamID uint64, receive *quic.RecvStr
 			c.mu.Unlock()
 			return quic.ErrStreamState
 		}
+	}
+	if streamID&0x03 == 0 && send.Closed() {
+		// STOP_SENDING can be applied by QUIC before this event is dispatched.
+		// Do not start an HTTP handler for a request the peer already canceled.
+		c.seenStreams[streamID] = struct{}{}
+		c.activeStreams[streamID] = receive
+		c.mu.Unlock()
+		_ = c.cancelQPACKStream(streamID)
+		_ = c.core.StopReceivingStream(streamID, ErrorRequestCancelled)
+		c.queueFlowControl()
+		if receive.FinalSizeKnown() && c.core.RetireStream(streamID) {
+			c.mu.Lock()
+			delete(c.seenStreams, streamID)
+			delete(c.activeStreams, streamID)
+			c.mu.Unlock()
+			c.queueFlowControl()
+		}
+		return nil
 	}
 	if streamID&0x03 == 0 {
 		if (c.goawaySent || c.goawaySending) && streamID >= c.goawayStreamID {
@@ -301,6 +327,10 @@ func (c *ServerConn) HandleConnectionEvents(events []quic.ConnectionEvent) error
 		return ErrHTTP3Connection
 	}
 	for _, event := range events {
+		if event.Kind == quic.ConnectionFrameReceived && event.Frame.Type == uint64(quic.FrameStopSending) && event.Frame.StreamID&0x03 == 0 {
+			c.cancelRequestForPeerStop(event.Frame.StreamID)
+			continue
+		}
 		if event.Kind != quic.ConnectionStreamData && event.Kind != quic.ConnectionStreamReset {
 			continue
 		}
@@ -314,6 +344,26 @@ func (c *ServerConn) HandleConnectionEvents(events []quic.ConnectionEvent) error
 		}
 	}
 	return nil
+}
+
+func (c *ServerConn) cancelRequestForPeerStop(streamID uint64) {
+	c.mu.Lock()
+	cancel := c.activeCancels[streamID]
+	body := c.activeBodies[streamID]
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if body != nil {
+		_ = body.CloseWithError(context.Canceled)
+	}
+	// ConnectionCore creates peer bidirectional receive state when it first
+	// observes STOP_SENDING, even if HTTP/3 has not dispatched request DATA yet.
+	// Stop that receive half as well so a canceled, headerless stream cannot
+	// retain QUIC stream state indefinitely.
+	if err := c.core.StopReceivingStream(streamID, ErrorRequestCancelled); err == nil {
+		c.queueFlowControl()
+	}
 }
 
 func (c *ServerConn) serveUnidirectional(streamID uint64, receive *quic.RecvStream) {
@@ -575,6 +625,12 @@ func (c *ServerConn) serveRequest(streamID uint64, receive *quic.RecvStream, sen
 	cancelQPACK := func() {
 		qpackCancelOnce.Do(func() { _ = c.cancelQPACKStream(streamID) })
 	}
+	if send == nil || send.Closed() {
+		cancelQPACK()
+		_ = c.core.StopReceivingStream(streamID, ErrorRequestCancelled)
+		c.queueFlowControl()
+		return
+	}
 	select {
 	case c.requestSlots <- struct{}{}:
 		defer func() { <-c.requestSlots }()
@@ -587,7 +643,6 @@ func (c *ServerConn) serveRequest(streamID uint64, receive *quic.RecvStream, sen
 		c.queueFlowControl()
 		return
 	}
-
 	bodyReader, bodyWriter := io.Pipe()
 	c.mu.Lock()
 	c.activeBodies[streamID] = bodyReader
@@ -599,6 +654,14 @@ func (c *ServerConn) serveRequest(streamID uint64, receive *quic.RecvStream, sen
 	c.activeCancels[streamID] = cancel
 	c.mu.Unlock()
 	defer cancel()
+	if send.Closed() {
+		cancel()
+		cancelQPACK()
+		_ = bodyReader.CloseWithError(context.Canceled)
+		_ = c.core.StopReceivingStream(streamID, ErrorRequestCancelled)
+		c.queueFlowControl()
+		return
+	}
 	response := newResponseWriter(c, streamID, send, "", c.cfg.MaxResponseFrameSize, c.cfg.MaxResponseHeaderBytes)
 	handlerDone := make(chan struct{})
 	var handlerStarted atomic.Bool
@@ -695,6 +758,14 @@ func (c *ServerConn) serveRequest(streamID uint64, receive *quic.RecvStream, sen
 			c.fail(readErr)
 			return
 		}
+		if errors.Is(readErr, ErrUnexpectedFrame) || errors.Is(readErr, ErrMalformedFrame) || errors.Is(readErr, ErrFrameLimit) {
+			// Invalid HTTP/3 frame order and malformed frame encoding are
+			// connection errors. A malformed HTTP message remains a request
+			// stream error and is handled below.
+			cancelQPACK()
+			c.fail(readErr)
+			return
+		}
 		var reset quic.StreamResetError
 		if errors.As(readErr, &reset) {
 			cancelQPACK()
@@ -749,11 +820,23 @@ func (c *ServerConn) makeRequest(head RequestHead, body io.ReadCloser, ctx conte
 		}
 	}
 	requestURL.Scheme = head.Scheme
-	requestURL.Host = head.Authority
+	if head.Authority != "" {
+		authority, parseErr := url.Parse("//" + head.Authority)
+		if parseErr != nil {
+			return nil, ErrMalformedRequest
+		}
+		requestURL.Host = authority.Host
+		requestURL.User = authority.User
+	}
 	header := make(http.Header)
 	var cookies []string
 	for _, field := range head.Headers {
 		if field.Name == "host" {
+			continue
+		}
+		if head.Method == http.MethodConnect && field.Name == "content-length" {
+			// CONNECT DATA carries tunnel bytes in HTTP/3, not request content
+			// framed by Content-Length.
 			continue
 		}
 		if field.Name == "cookie" {
@@ -766,15 +849,15 @@ func (c *ServerConn) makeRequest(head RequestHead, body io.ReadCloser, ctx conte
 		header.Set("Cookie", strings.Join(cookies, "; "))
 	}
 	contentLength := int64(-1)
-	if head.HasContentLength {
+	if head.HasContentLength && head.Method != http.MethodConnect {
 		contentLength = head.ContentLength
 	}
 	req := &http.Request{
 		Method: head.Method, URL: requestURL, Proto: "HTTP/3.0", ProtoMajor: 3, ProtoMinor: 0,
-		Header: header, Body: body, ContentLength: contentLength, Host: head.Authority,
+		Header: header, Body: body, ContentLength: contentLength, Host: requestURL.Host,
 		RequestURI: head.Path, RemoteAddr: c.cfg.RemoteAddr, TLS: &c.cfg.TLSState,
 	}
-	return req.WithContext(ctx), nil
+	return req.WithContext(withExtendedConnectProtocol(ctx, head.Protocol)), nil
 }
 
 func readQUICVarint(stream io.Reader) (uint64, error) {
@@ -1074,6 +1157,7 @@ type responseWriter struct {
 	hasContentLength bool
 	maxFrame         int
 	maxHeader        int
+	frameBuf         []byte
 	err              error
 }
 
@@ -1130,8 +1214,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	bodyAllowed := w.method != http.MethodHead && w.status != http.StatusNoContent &&
-		w.status != http.StatusResetContent && w.status != http.StatusNotModified && w.status >= 200
+	bodyAllowed := w.bodyAllowedLocked()
 	if !bodyAllowed {
 		w.mu.Unlock()
 		return len(p), nil
@@ -1144,11 +1227,12 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	}
 	written := 0
 	for written < len(p) {
-		end := written + w.maxFrame
-		if end > len(p) {
-			end = len(p)
+		chunkLen := w.maxFrame
+		if remaining := len(p) - written; chunkLen > remaining {
+			chunkLen = remaining
 		}
-		frame, err := AppendFrame(nil, FrameData, p[written:end])
+		end := written + chunkLen
+		frame, err := AppendFrame(w.frameBuf[:0], FrameData, p[written:end])
 		if err != nil {
 			w.err = err
 			w.mu.Unlock()
@@ -1159,6 +1243,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 			w.mu.Unlock()
 			return written, err
 		}
+		w.frameBuf = frame[:0]
 		w.responseBytes += int64(end - written)
 		written = end
 	}
@@ -1179,7 +1264,8 @@ func (w *responseWriter) Flush() {
 func (w *responseWriter) writeHeadersLocked(status int) error {
 	w.hasContentLength = false
 	w.contentLength = 0
-	if status >= 200 {
+	tunnelResponse := w.method == http.MethodConnect && status >= 200 && status < 300
+	if status >= 200 && !tunnelResponse {
 		for _, trailerSpec := range w.header.Values("Trailer") {
 			for _, part := range strings.Split(trailerSpec, ",") {
 				name := strings.ToLower(strings.TrimSpace(part))
@@ -1203,7 +1289,11 @@ func (w *responseWriter) writeHeadersLocked(status int) error {
 		if !validQPACKName(name) || name[0] == ':' {
 			return ErrMalformedRequest
 		}
-		if name == "content-length" && (status < 200 || status == http.StatusNoContent || status == http.StatusResetContent) {
+		if name == "trailer" && tunnelResponse {
+			continue
+		}
+		if name == "content-length" && (status < 200 || status == http.StatusNoContent || status == http.StatusResetContent ||
+			w.method == http.MethodConnect && status >= 200 && status < 300) {
 			continue
 		}
 		if name == "content-length" {
@@ -1279,12 +1369,12 @@ func (w *responseWriter) finish() error {
 	if !w.wroteFinal && w.err == nil {
 		w.writeHeaderLocked(http.StatusOK)
 	}
-	bodyAllowed := w.method != http.MethodHead && w.status != http.StatusNoContent &&
-		w.status != http.StatusResetContent && w.status != http.StatusNotModified
+	tunnelResponse := w.method == http.MethodConnect && w.status >= 200 && w.status < 300
+	bodyAllowed := w.bodyAllowedLocked()
 	if w.err == nil && w.wroteFinal && bodyAllowed && w.hasContentLength && w.responseBytes != w.contentLength {
 		w.err = ErrResponseContentLength
 	}
-	if w.err == nil && w.wroteFinal && bodyAllowed {
+	if w.err == nil && w.wroteFinal && bodyAllowed && !tunnelResponse {
 		if trailerErr := w.writeTrailersLocked(); trailerErr != nil {
 			w.err = trailerErr
 		}
@@ -1294,10 +1384,18 @@ func (w *responseWriter) finish() error {
 	if err == nil {
 		err = w.send.CloseWrite()
 	} else {
-		_ = w.send.Abort(ErrorInternal)
+		_ = w.send.Abort(ErrorCodeFor(err))
 	}
 	w.conn.notifyWriteReady()
 	return err
+}
+
+func (w *responseWriter) bodyAllowedLocked() bool {
+	if w.method == http.MethodConnect && w.status >= 200 && w.status < 300 {
+		return true
+	}
+	return w.method != http.MethodHead && w.status != http.StatusNoContent &&
+		w.status != http.StatusResetContent && w.status != http.StatusNotModified && w.status >= 200
 }
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w }

@@ -10,6 +10,8 @@ import (
 
 var ErrPacketSchedulerState = errors.New("quic: invalid packet scheduler state")
 
+const maxReusableScheduledFrames = 256
+
 // PacketSchedulerConfig identifies the peer and local connection IDs used in
 // protected packet headers. One scheduler must own packet emission for a
 // ConnectionCore so queued frames are never selected by competing writers.
@@ -26,14 +28,18 @@ type PacketSchedulerConfig struct {
 // It does not own a UDP socket; the caller writes PreparedPacket.Datagram and
 // then commits it, or abandons it if the write failed.
 type PacketScheduler struct {
-	mu      sync.Mutex
-	core    *ConnectionCore
-	version uint32
-	dcid    []byte
-	scid    []byte
-	token   []byte
-	maxSize int
-	pending *PreparedPacket
+	mu                  sync.Mutex
+	core                *ConnectionCore
+	version             uint32
+	dcid                []byte
+	scid                []byte
+	token               []byte
+	maxSize             int
+	pending             *PreparedPacket
+	pendingScratch      []OutboundFrame
+	prober              *MTUProber
+	probeInFlight       map[uint64]int
+	nonProbeLargeLosses int
 }
 
 // PreparedPacket is immutable packet data plus the state needed to commit a
@@ -51,6 +57,7 @@ type PreparedPacket struct {
 	crypto       bool
 	ackEliciting bool
 	inFlight     bool
+	mtuProbe     bool
 	committed    bool
 	sub          []*PreparedPacket
 }
@@ -72,12 +79,15 @@ func NewPacketScheduler(config PacketSchedulerConfig) (*PacketScheduler, error) 
 	if maxSize < DefaultMaxDatagramSize || maxSize > MaxUDPPayloadSize {
 		return nil, ErrPacketSize
 	}
-	return &PacketScheduler{
+	s := &PacketScheduler{
 		core: config.Core, version: config.Version,
 		dcid:  append([]byte(nil), config.DestinationConnectionID...),
 		scid:  append([]byte(nil), config.SourceConnectionID...),
-		token: append([]byte(nil), config.InitialToken...), maxSize: maxSize,
-	}, nil
+		token: append([]byte(nil), config.InitialToken...), maxSize: DefaultMaxDatagramSize,
+		probeInFlight: make(map[uint64]int),
+	}
+	s.prober = NewMTUProber(s, maxSize)
+	return s, nil
 }
 
 // SetDestinationConnectionID updates the peer destination CID (used by clients
@@ -91,6 +101,17 @@ func (s *PacketScheduler) SetDestinationConnectionID(dcid []byte) {
 	s.mu.Unlock()
 }
 
+// DestinationConnectionID returns a copy of the peer CID used for outgoing
+// packets.
+func (s *PacketScheduler) DestinationConnectionID() []byte {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.dcid...)
+}
+
 // SetMaxPacketSize updates the outbound datagram size ceiling (for PLPMTUD
 // probing or blackhole fallback to DefaultMaxDatagramSize).
 func (s *PacketScheduler) SetMaxPacketSize(size int) error {
@@ -101,15 +122,251 @@ func (s *PacketScheduler) SetMaxPacketSize(size int) error {
 		return ErrPacketSize
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.maxSize = size
-	s.mu.Unlock()
+	if s.prober == nil {
+		return nil
+	}
+	p := s.prober
+	oldLimit := p.maxSize
+	p.maxSize = size
+	p.candidates = mtuProbeCandidates(size)
+	if size < p.searchMax {
+		p.searchMax = size
+	} else if size > oldLimit && p.searchMax == oldLimit {
+		// The previous search ceiling was the configured limit, not a
+		// suspected path black hole. A larger configured ceiling can extend it.
+		p.searchMax = size
+	}
+	if p.currentMTU > size {
+		p.currentMTU = size
+	}
+	if p.searchMax < p.currentMTU {
+		p.searchMax = p.currentMTU
+	}
+	if p.customProbe <= p.currentMTU || p.customProbe > p.searchMax {
+		p.customProbe = 0
+	}
+	p.nextIdx = 0
+	for p.nextIdx < len(p.candidates) && p.candidates[p.nextIdx] <= p.currentMTU {
+		p.nextIdx++
+	}
+	p.probeLosses = 0
 	return nil
+}
+
+// MTUProber implements conservative DPLPMTUD stepping (RFC 8899 / RFC 9000 §14.3)
+// with automatic fallback to DefaultMaxDatagramSize on consecutive probe losses.
+type MTUProber struct {
+	sched       *PacketScheduler
+	baseMTU     int
+	currentMTU  int
+	candidates  []int
+	nextIdx     int
+	probeLosses int
+	maxSize     int
+	searchMax   int
+	customProbe int
+}
+
+// NewMTUProber creates a DPLPMTUD prober bounded by maxAllowedSize.
+func NewMTUProber(sched *PacketScheduler, maxAllowedSize int) *MTUProber {
+	if maxAllowedSize < DefaultMaxDatagramSize {
+		maxAllowedSize = DefaultMaxDatagramSize
+	}
+	if maxAllowedSize > MaxUDPPayloadSize {
+		maxAllowedSize = MaxUDPPayloadSize
+	}
+	candidates := mtuProbeCandidates(maxAllowedSize)
+	return &MTUProber{
+		sched:      sched,
+		baseMTU:    DefaultMaxDatagramSize,
+		currentMTU: DefaultMaxDatagramSize,
+		candidates: candidates,
+		maxSize:    maxAllowedSize,
+		searchMax:  maxAllowedSize,
+	}
+}
+
+func mtuProbeCandidates(maxAllowedSize int) []int {
+	var candidates []int
+	for _, candidate := range []int{1350, 1452, maxAllowedSize} {
+		if candidate > DefaultMaxDatagramSize && candidate <= maxAllowedSize {
+			if len(candidates) == 0 || candidates[len(candidates)-1] != candidate {
+				candidates = append(candidates, candidate)
+			}
+		}
+	}
+	return candidates
+}
+
+// NextProbeSize returns the next candidate MTU to probe, or (0, false) when
+// probing has reached the ceiling or search is complete.
+func (p *MTUProber) NextProbeSize() (int, bool) {
+	if p == nil {
+		return 0, false
+	}
+	if p.customProbe > p.currentMTU && p.customProbe <= p.searchMax {
+		return p.customProbe, true
+	}
+	for p.nextIdx < len(p.candidates) && (p.candidates[p.nextIdx] <= p.currentMTU || p.candidates[p.nextIdx] > p.searchMax) {
+		p.nextIdx++
+	}
+	if p.nextIdx >= len(p.candidates) {
+		return 0, false
+	}
+	return p.candidates[p.nextIdx], true
+}
+
+// OnProbeAcked promotes CurrentMTU and advances either the candidate list or
+// the binary-search refinement interval.
+func (p *MTUProber) OnProbeAcked(size int) {
+	if p == nil || size <= p.currentMTU || size > p.searchMax {
+		return
+	}
+	p.currentMTU = size
+	p.probeLosses = 0
+	if p.customProbe == size {
+		p.customProbe = 0
+		if p.searchMax-p.currentMTU >= 32 {
+			mid := (p.currentMTU + p.searchMax) / 2
+			if mid > p.currentMTU && mid <= p.searchMax {
+				p.customProbe = mid
+			}
+		}
+		return
+	}
+	if p.nextIdx < len(p.candidates) && p.candidates[p.nextIdx] == size {
+		p.nextIdx++
+	}
+}
+
+// OnProbeLost records a probe loss. After two consecutive losses at the same
+// probe size, it narrows the search ceiling and binary-searches between
+// currentMTU and the failed probe size instead of discarding a confirmed MTU.
+func (p *MTUProber) OnProbeLost() {
+	if p == nil {
+		return
+	}
+	p.probeLosses++
+	if p.probeLosses < 2 {
+		return
+	}
+	failedSize, ok := p.NextProbeSize()
+	if !ok {
+		p.ForceFallback()
+		return
+	}
+	p.probeLosses = 0
+	p.customProbe = 0
+	if failedSize-1 < p.searchMax {
+		p.searchMax = failedSize - 1
+	}
+	if p.searchMax-p.currentMTU >= 32 {
+		mid := (p.currentMTU + p.searchMax) / 2
+		if mid > p.currentMTU && mid <= p.searchMax {
+			p.customProbe = mid
+			return
+		}
+	}
+	p.nextIdx = len(p.candidates)
+}
+
+// ForceFallback drops CurrentMTU back to baseMTU (1200) and stops probing
+// after path black-hole detection.
+func (p *MTUProber) ForceFallback() {
+	if p == nil {
+		return
+	}
+	p.currentMTU = p.baseMTU
+	p.searchMax = p.baseMTU
+	p.customProbe = 0
+	p.nextIdx = len(p.candidates)
+}
+
+// CurrentMTU returns the active confirmed MTU from the scheduler's prober.
+func (p *MTUProber) CurrentMTU() int {
+	if p == nil {
+		return DefaultMaxDatagramSize
+	}
+	return p.currentMTU
+}
+
+// OnRecovery feeds ACK and loss results back into the scheduler's DPLPMTUD prober.
+func (s *PacketScheduler) OnRecovery(res RecoveryResult) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prober == nil {
+		return
+	}
+	for _, acked := range res.Acknowledged {
+		size, ok := s.probeInFlight[acked.Number]
+		if ok {
+			delete(s.probeInFlight, acked.Number)
+			s.prober.OnProbeAcked(size)
+			s.maxSize = s.prober.CurrentMTU()
+			if size > DefaultMaxDatagramSize {
+				s.nonProbeLargeLosses = 0
+			}
+		} else if !acked.MTUProbe && acked.Bytes > DefaultMaxDatagramSize {
+			s.nonProbeLargeLosses = 0
+		}
+	}
+	for _, lost := range res.Lost {
+		_, ok := s.probeInFlight[lost.Number]
+		if ok {
+			delete(s.probeInFlight, lost.Number)
+			s.prober.OnProbeLost()
+			s.maxSize = s.prober.CurrentMTU()
+		} else if !lost.MTUProbe && lost.Bytes > DefaultMaxDatagramSize {
+			s.nonProbeLargeLosses++
+			if s.nonProbeLargeLosses >= 3 {
+				s.prober.ForceFallback()
+				s.maxSize = s.prober.CurrentMTU()
+				s.nonProbeLargeLosses = 0
+			}
+		}
+	}
+}
+
+// CurrentMTU returns the scheduler's current confirmed PLPMTUD size.
+func (s *PacketScheduler) CurrentMTU() int {
+	if s == nil {
+		return DefaultMaxDatagramSize
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prober == nil {
+		return DefaultMaxDatagramSize
+	}
+	return s.prober.CurrentMTU()
+}
+
+// ResetPLPMTUD resets path-MTU probing back to DefaultMaxDatagramSize (e.g.
+// after connection migration to a new network path).
+func (s *PacketScheduler) ResetPLPMTUD() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	maxAllowed := s.maxSize
+	if s.prober != nil {
+		maxAllowed = s.prober.maxSize
+	}
+	s.maxSize = DefaultMaxDatagramSize
+	s.nonProbeLargeLosses = 0
+	clear(s.probeInFlight)
+	s.prober = NewMTUProber(s, maxAllowed)
+	s.mu.Unlock()
 }
 
 // ApplyRetry switches subsequent Initial packets to the Retry source CID and
 // token. It fails while a previously prepared packet is awaiting commit.
 func (s *PacketScheduler) ApplyRetry(dcid, token []byte) error {
-	if s == nil || len(dcid) == 0 || len(dcid) > MaxConnectionIDLength ||
+	if s == nil || len(dcid) > MaxConnectionIDLength ||
 		len(token) == 0 || uint64(len(token)) > MaxVarint {
 		return ErrPacketSchedulerState
 	}
@@ -294,6 +551,90 @@ func (s *PacketScheduler) PrepareProbe(space PacketNumberSpaceKind, now time.Tim
 	return prepared, true, nil
 }
 
+// PrepareMTUProbe builds an ACK-eliciting 1-RTT PING packet padded to the next
+// candidate size. The packet number is correlated with recovery on commit.
+func (s *PacketScheduler) PrepareMTUProbe(now time.Time) (*PreparedPacket, bool, error) {
+	if s == nil || s.core == nil {
+		return nil, false, ErrPacketSchedulerState
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prober == nil {
+		return nil, false, ErrPacketSchedulerState
+	}
+	if s.pending != nil || !s.core.Ready() || s.core.PacingDelay(now) > 0 || len(s.probeInFlight) > 0 {
+		return nil, false, nil
+	}
+	size, ok := s.prober.NextProbeSize()
+	if !ok {
+		return nil, false, nil
+	}
+	if size < DefaultMaxDatagramSize || size > MaxUDPPayloadSize {
+		return nil, false, ErrPacketSize
+	}
+	// A probe may exceed the confirmed path MTU, but must stay within the
+	// configured local ceiling and the peer's advertised UDP payload limit.
+	maxSize := s.prober.maxSize
+	if peerLimit, ok := s.core.PeerMaxUDPPayloadSize(); ok && peerLimit < uint64(maxSize) {
+		maxSize = int(peerLimit)
+	}
+	if size > maxSize {
+		// The peer or local path ceiling cannot carry the next candidate. Keep
+		// the currently confirmed size and stop probing this path.
+		s.prober.nextIdx = len(s.prober.candidates)
+		return nil, false, nil
+	}
+	key := s.core.WriteKey(tls.QUICEncryptionLevelApplication)
+	if key == nil {
+		return nil, false, ErrEncryptionLevel
+	}
+	pn, err := s.core.ReservePacketNumber(PacketNumberSpaceApplication)
+	if err != nil {
+		return nil, false, err
+	}
+	largestAcked, hasLargestAcked := s.core.LargestAcknowledged(PacketNumberSpaceApplication)
+	frame, err := AppendVarint(nil, uint64(FramePing))
+	if err != nil {
+		if releaseErr := s.releasePacketNumberLocked(PacketNumberSpaceApplication, pn); releaseErr != nil {
+			return nil, false, errors.Join(err, releaseErr)
+		}
+		return nil, false, err
+	}
+	spec := ProtectedPacketSpec{
+		Type: PacketShortHeader, Version: s.version,
+		DestinationConnectionID: s.dcid,
+		PacketNumber:            pn,
+		LargestAcknowledged:     largestAcked, HasLargestAcknowledged: hasLargestAcked,
+		KeyPhase: s.core.WriteKeyPhase(), MinPacketSize: size, MaxPacketSize: maxSize,
+	}
+	datagram, err := BuildProtectedPacket(key, spec, frame)
+	if err != nil || len(datagram) != size {
+		if releaseErr := s.releasePacketNumberLocked(PacketNumberSpaceApplication, pn); releaseErr != nil {
+			if err != nil {
+				return nil, false, errors.Join(err, releaseErr)
+			}
+			return nil, false, releaseErr
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return nil, false, ErrPacketSize
+	}
+	if !s.core.CanSend(PacketNumberSpaceApplication, len(datagram)) {
+		if err := s.releasePacketNumberLocked(PacketNumberSpaceApplication, pn); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	prepared := &PreparedPacket{
+		Datagram: datagram, Number: pn, Level: tls.QUICEncryptionLevelApplication,
+		scheduler: s, space: PacketNumberSpaceApplication,
+		ackEliciting: true, inFlight: true, mtuProbe: true,
+	}
+	s.pending = prepared
+	return prepared, true, nil
+}
+
 // PreparePathPacket builds an ACK-eliciting 1-RTT packet containing one path
 // validation frame without draining the connection's application queue.
 func (s *PacketScheduler) PreparePathPacket(frame []byte, now time.Time) (*PreparedPacket, bool, error) {
@@ -345,6 +686,14 @@ func (s *PacketScheduler) PreparePathPacket(frame []byte, now time.Time) (*Prepa
 }
 
 func (s *PacketScheduler) prepareLevel(level tls.QUICEncryptionLevel, space PacketNumberSpaceKind, packetType PacketType, key *PacketKey, now time.Time, probe bool) (*PreparedPacket, bool, error) {
+	defer func() {
+		clear(s.pendingScratch)
+		if cap(s.pendingScratch) <= maxReusableScheduledFrames {
+			s.pendingScratch = s.pendingScratch[:0]
+		} else {
+			s.pendingScratch = nil
+		}
+	}()
 	const headerReserve = 80 // Covers maximum CIDs, packet number, tag and framing.
 	maxSize := s.effectiveMaxSizeLocked()
 	frameBudget := maxSize - headerReserve
@@ -363,7 +712,8 @@ func (s *PacketScheduler) prepareLevel(level tls.QUICEncryptionLevel, space Pack
 	}
 	var tooLarge error
 	for index, queue := range queueCandidates {
-		candidateFrames, _, pendingErr := queue.Pending(frameBudget - len(ackWire))
+		candidateFrames, _, pendingErr := queue.PendingInto(s.pendingScratch, frameBudget-len(ackWire))
+		s.pendingScratch = candidateFrames
 		if errors.Is(pendingErr, ErrReliableFrameTooLarge) {
 			tooLarge = pendingErr
 			continue
@@ -560,6 +910,13 @@ func (s *PacketScheduler) ackWire(space PacketNumberSpaceKind, now time.Time, li
 // acknowledges the included receive ranges. sentAt must be the actual UDP
 // write completion time.
 func (s *PacketScheduler) Commit(packet *PreparedPacket, sentAt time.Time) error {
+	return s.CommitWithECN(packet, sentAt, 0)
+}
+
+// CommitWithECN records the ECN codepoint applied to the UDP datagram. A
+// coalesced datagram applies the same IP codepoint to each contained QUIC
+// packet.
+func (s *PacketScheduler) CommitWithECN(packet *PreparedPacket, sentAt time.Time, codepoint uint8) error {
 	if s == nil || packet == nil {
 		return ErrPacketSchedulerState
 	}
@@ -571,7 +928,7 @@ func (s *PacketScheduler) Commit(packet *PreparedPacket, sentAt time.Time) error
 	if len(packet.sub) > 0 {
 		var firstErr error
 		for _, sub := range packet.sub {
-			if err := s.commitOneLocked(sub, sentAt); err != nil && firstErr == nil {
+			if err := s.commitOneLocked(sub, sentAt, codepoint); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -582,7 +939,7 @@ func (s *PacketScheduler) Commit(packet *PreparedPacket, sentAt time.Time) error
 		s.pending = nil
 		return firstErr
 	}
-	err := s.commitOneLocked(packet, sentAt)
+	err := s.commitOneLocked(packet, sentAt, codepoint)
 	if packet.ackEliciting {
 		s.core.OnPacedSend(len(packet.Datagram), sentAt)
 	}
@@ -591,10 +948,11 @@ func (s *PacketScheduler) Commit(packet *PreparedPacket, sentAt time.Time) error
 	return err
 }
 
-func (s *PacketScheduler) commitOneLocked(packet *PreparedPacket, sentAt time.Time) error {
+func (s *PacketScheduler) commitOneLocked(packet *PreparedPacket, sentAt time.Time, codepoint uint8) error {
 	sent := SentPacket{
 		Number: packet.Number, SentAt: sentAt, Bytes: len(packet.Datagram),
-		AckEliciting: packet.ackEliciting, InFlight: packet.inFlight,
+		ECNCodepoint: codepoint,
+		AckEliciting: packet.ackEliciting, InFlight: packet.inFlight, MTUProbe: packet.mtuProbe,
 	}
 	var err error
 	if len(packet.frameIDs) == 0 {
@@ -607,6 +965,9 @@ func (s *PacketScheduler) commitOneLocked(packet *PreparedPacket, sentAt time.Ti
 	if err == nil && packet.withACK {
 		s.core.AckSentIfGeneration(packet.space, packet.ackGen)
 	}
+	if err == nil && packet.mtuProbe {
+		s.probeInFlight[packet.Number] = len(packet.Datagram)
+	}
 	return err
 }
 
@@ -614,6 +975,11 @@ func (s *PacketScheduler) commitOneLocked(packet *PreparedPacket, sentAt time.Ti
 // uncertain. It records the packet as possibly sent so a peer ACK is valid,
 // but leaves reliable frames and ACK ranges pending for safe retransmission.
 func (s *PacketScheduler) Abandon(packet *PreparedPacket) error {
+	return s.AbandonWithECN(packet, 0)
+}
+
+// AbandonWithECN retains the mark used by a write with an uncertain result.
+func (s *PacketScheduler) AbandonWithECN(packet *PreparedPacket, codepoint uint8) error {
 	if s == nil || packet == nil {
 		return ErrPacketSchedulerState
 	}
@@ -626,11 +992,11 @@ func (s *PacketScheduler) Abandon(packet *PreparedPacket) error {
 	var firstErr error
 	if len(packet.sub) != 0 {
 		for _, sub := range packet.sub {
-			if err := s.recordPossiblySentLocked(sub, sentAt); err != nil && firstErr == nil {
+			if err := s.recordPossiblySentLocked(sub, sentAt, codepoint); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-	} else if err := s.recordPossiblySentLocked(packet, sentAt); err != nil {
+	} else if err := s.recordPossiblySentLocked(packet, sentAt, codepoint); err != nil {
 		firstErr = err
 	}
 	if packet.ackEliciting {
@@ -641,11 +1007,16 @@ func (s *PacketScheduler) Abandon(packet *PreparedPacket) error {
 	return firstErr
 }
 
-func (s *PacketScheduler) recordPossiblySentLocked(packet *PreparedPacket, sentAt time.Time) error {
-	return s.core.RecordPacketSent(packet.space, SentPacket{
+func (s *PacketScheduler) recordPossiblySentLocked(packet *PreparedPacket, sentAt time.Time, codepoint uint8) error {
+	err := s.core.RecordPacketSent(packet.space, SentPacket{
 		Number: packet.Number, SentAt: sentAt, Bytes: len(packet.Datagram),
-		AckEliciting: packet.ackEliciting, InFlight: packet.inFlight,
+		ECNCodepoint: codepoint,
+		AckEliciting: packet.ackEliciting, InFlight: packet.inFlight, MTUProbe: packet.mtuProbe,
 	})
+	if err == nil && packet.mtuProbe {
+		s.probeInFlight[packet.Number] = len(packet.Datagram)
+	}
+	return err
 }
 
 // AbandonUnsent releases packet numbers for a prepared packet that was

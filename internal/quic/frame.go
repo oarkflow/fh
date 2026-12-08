@@ -292,6 +292,21 @@ func AppendConnectionClose(dst []byte, application bool, code, frameType uint64,
 
 func AppendUint32(dst []byte, value uint32) []byte { return binary.BigEndian.AppendUint32(dst, value) }
 
+// AppendNewTokenFrame encodes a NEW_TOKEN frame (RFC 9000 §19.7).
+func AppendNewTokenFrame(dst, token []byte) ([]byte, error) {
+	if len(token) == 0 {
+		return dst, ErrMalformedFrame
+	}
+	var err error
+	if dst, err = AppendVarint(dst, uint64(FrameNewToken)); err != nil {
+		return dst, err
+	}
+	if dst, err = AppendVarint(dst, uint64(len(token))); err != nil {
+		return dst, err
+	}
+	return append(dst, token...), nil
+}
+
 // AppendNewConnectionIDFrame encodes a NEW_CONNECTION_ID frame (RFC 9000 §19.15).
 func AppendNewConnectionIDFrame(dst []byte, sequence, retirePriorTo uint64, cid, resetToken []byte) ([]byte, error) {
 	if retirePriorTo > sequence || len(cid) == 0 || len(cid) > MaxConnectionIDLength || len(resetToken) != 16 {

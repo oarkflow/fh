@@ -214,7 +214,11 @@ func buildPaddedProtectedPacket(key *PacketKey, spec ProtectedPacketSpec, plaint
 			}
 			return packet, nil
 		}
-		plain = appendPadding(plain, minPacketSize-len(packet))
+		pad := minPacketSize - len(packet)
+		if isLong && pad > 1 && len(plain) < 64 {
+			pad-- // Account for 1-byte -> 2-byte Length varint growth.
+		}
+		plain = appendPadding(plain, pad)
 	}
 	return nil, ErrPacketSize
 }

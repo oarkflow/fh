@@ -22,14 +22,19 @@ var (
 	ErrUnsentPacketHistoryLimit = errors.New("quic: unsent packet history limit exceeded")
 )
 
-const maxUnsentPacketRanges = 4096
+const (
+	maxUnsentPacketRanges = 4096
+	maxECNSentRanges      = 4096
+)
 
 type SentPacket struct {
 	Number       uint64
 	SentAt       time.Time
 	Bytes        int
+	ECNCodepoint uint8
 	AckEliciting bool
 	InFlight     bool
+	MTUProbe     bool
 	Lost         bool
 	FrameIDs     []uint64
 }
@@ -46,6 +51,15 @@ const (
 	RecoveryTimeoutNone RecoveryTimeoutKind = iota
 	RecoveryTimeoutLoss
 	RecoveryTimeoutPTO
+)
+
+// ECNState represents the RFC 9000 §13.4.1 ECN validation lifecycle on a path.
+type ECNState uint8
+
+const (
+	ECNTesting ECNState = iota
+	ECNCapable
+	ECNFailed
 )
 
 // recoveryState contains path-wide RTT, congestion, and PTO state. Packet
@@ -74,6 +88,7 @@ type congestionPacketHistory struct {
 	sentAt         time.Time
 	status         uint8
 	afterRTTSample bool
+	mtuProbe       bool
 }
 
 const (
@@ -86,20 +101,29 @@ const (
 // Recovery tracks sent packets, RTT, loss thresholds, probe timeout, and
 // congestion state for one QUIC packet-number space.
 type Recovery struct {
-	sent             map[uint64]*SentPacket
-	order            []uint64
-	unsentRanges     []AckRange
-	untrackedSent    [untrackedPacketHistory]untrackedSentPacket
-	state            *recoveryState
-	largestSent      uint64
-	hasSent          bool
-	largestAcked     uint64
-	hasAcked         bool
-	lastAckEliciting time.Time
-	hasAckEliciting  bool
-	hasECN           bool
-	ecnDisabled      bool
-	lastECN          [3]uint64
+	sent                  map[uint64]*SentPacket
+	order                 []uint64
+	unsentRanges          []AckRange
+	untrackedSent         [untrackedPacketHistory]untrackedSentPacket
+	state                 *recoveryState
+	largestSent           uint64
+	hasSent               bool
+	largestAcked          uint64
+	hasAcked              bool
+	largestAckedSentAt    time.Time
+	hasLargestAckedSentAt bool
+	lastAckEliciting      time.Time
+	hasAckEliciting       bool
+	hasECN                bool
+	ecnDisabled           bool
+	ecnState              ECNState
+	ecnTestingSent        uint64
+	ecnTestingLost        uint64
+	lastECN               [3]uint64
+	ecnSent               [3]uint64
+	ecnAckedPending       [2]uint64
+	ecnPending            []ecnSentRange
+	ecnScratch            []ecnSentRange
 }
 
 type untrackedSentPacket struct {
@@ -109,9 +133,21 @@ type untrackedSentPacket struct {
 	acked  bool
 }
 
+// ecnSentRange records consecutive packets sent with the same ECT marking.
+// Keeping ranges lets recovery validate late ACKs without retaining a map
+// entry for every sent packet.
+type ecnSentRange struct {
+	smallest  uint64
+	largest   uint64
+	codepoint uint8
+}
+
 func NewRecovery(maxDatagramSize int) *Recovery {
 	if maxDatagramSize < DefaultMaxDatagramSize {
 		maxDatagramSize = DefaultMaxDatagramSize
+	}
+	if maxDatagramSize > MaxUDPPayloadSize {
+		maxDatagramSize = MaxUDPPayloadSize
 	}
 	m := int64(maxDatagramSize)
 	return &Recovery{
@@ -143,8 +179,38 @@ func (r *Recovery) SetPeerAckParameters(exponent uint8, maxDelay time.Duration) 
 	return nil
 }
 
+// ResetPath resets RTT, congestion window, and PTO state upon migrating to a
+// new network path (RFC 9000 §9.4 / RFC 9002 §6.2.4).
+func (r *Recovery) ResetPath() {
+	if r == nil || r.state == nil {
+		return
+	}
+	m := r.state.maxDatagramSize
+	r.state.minRTT = 0
+	r.state.latestRTT = 0
+	r.state.smoothedRTT = DefaultInitialRTT
+	r.state.rttVariance = DefaultInitialRTT / 2
+	r.state.hasRTTSample = false
+	r.state.cwnd = 10 * m
+	r.state.ssthresh = int64(^uint64(0) >> 1)
+	r.state.recoveryStart = time.Time{}
+	r.state.ptoCount = 0
+	r.state.avoidanceCredit = 0
+	r.state.nextPacedSend = time.Time{}
+	r.ecnState = ECNTesting
+	r.ecnDisabled = false
+	r.ecnTestingSent = 0
+	r.ecnTestingLost = 0
+	r.ecnAckedPending = [2]uint64{}
+	// ACK_ECN counters and sent-mark totals are cumulative for the packet
+	// number space. Keep those baselines across migration, but forget old-path
+	// marks so only acknowledgments for the new path can complete validation.
+	r.ecnPending = nil
+	r.ecnScratch = r.ecnScratch[:0]
+}
+
 func (r *Recovery) OnPacketSent(p SentPacket) error {
-	if r == nil || p.Number > MaxVarint || p.Bytes < 0 || p.Number <= r.largestSent && r.hasSent {
+	if r == nil || p.Number > MaxVarint || p.Bytes < 0 || p.Bytes > MaxUDPPayloadSize || p.ECNCodepoint > 3 || p.Number <= r.largestSent && r.hasSent {
 		return ErrMalformedPacket
 	}
 	if len(p.FrameIDs) > 4096 || len(p.FrameIDs) != 0 && !p.AckEliciting {
@@ -163,6 +229,10 @@ func (r *Recovery) OnPacketSent(p SentPacket) error {
 	if p.InFlight && p.Bytes == 0 {
 		return ErrMalformedPacket
 	}
+	maxInt64 := int64(^uint64(0) >> 1)
+	if p.InFlight && int64(p.Bytes) > maxInt64-r.state.bytesInFlight {
+		return ErrMalformedPacket
+	}
 	if hasUnsent && len(r.unsentRanges) >= maxUnsentPacketRanges {
 		// Stop recovery rather than forget a gap and accept an ACK for a packet
 		// that was never sent. This can only be reached after repeated local
@@ -170,6 +240,19 @@ func (r *Recovery) OnPacketSent(p SentPacket) error {
 		return ErrUnsentPacketHistoryLimit
 	}
 	r.largestSent, r.hasSent = p.Number, true
+	switch p.ECNCodepoint {
+	case 0x01:
+		r.ecnSent[1]++
+		if !r.ecnDisabled && r.ecnState == ECNTesting {
+			r.ecnTestingSent++
+		}
+	case 0x02:
+		r.ecnSent[0]++
+		if !r.ecnDisabled && r.ecnState == ECNTesting {
+			r.ecnTestingSent++
+		}
+	}
+	r.trackECNMark(p.Number, p.ECNCodepoint)
 	if hasUnsent {
 		r.unsentRanges = append(r.unsentRanges, unsent)
 	}
@@ -196,14 +279,141 @@ func (r *Recovery) OnPacketSent(p SentPacket) error {
 	r.sent[p.Number] = sent
 	r.order = append(r.order, p.Number)
 	if sent.AckEliciting && sent.InFlight {
-		history := &congestionPacketHistory{sentAt: sent.SentAt, afterRTTSample: r.state.hasRTTSample}
+		history := &congestionPacketHistory{
+			sentAt: sent.SentAt, afterRTTSample: r.state.hasRTTSample,
+			mtuProbe: sent.MTUProbe,
+		}
 		r.state.packetHistory = append(r.state.packetHistory, history)
 		r.state.historyByPacket[sent] = history
 	}
 	return nil
 }
 
+func (r *Recovery) trackECNMark(number uint64, codepoint uint8) {
+	if r == nil || r.ecnDisabled || codepoint != 0x01 && codepoint != 0x02 {
+		return
+	}
+	if n := len(r.ecnPending); n > 0 {
+		last := &r.ecnPending[n-1]
+		if last.codepoint == codepoint && last.largest < MaxVarint && last.largest+1 == number {
+			last.largest = number
+			return
+		}
+	}
+	if len(r.ecnPending) >= maxECNSentRanges {
+		r.disableECN()
+		return
+	}
+	r.ecnPending = append(r.ecnPending, ecnSentRange{
+		smallest: number, largest: number, codepoint: codepoint,
+	})
+}
+
+func (r *Recovery) acknowledgeECNMarks(ackRanges []AckRange) (newlyAcked [2]uint64) {
+	if r == nil || r.ecnDisabled || len(r.ecnPending) == 0 {
+		return newlyAcked
+	}
+	remaining := r.ecnScratch[:0]
+	rangeLimitExceeded := false
+	appendRemaining := func(current ecnSentRange) {
+		if rangeLimitExceeded {
+			return
+		}
+		if len(remaining) > 0 {
+			last := &remaining[len(remaining)-1]
+			if last.codepoint == current.codepoint && last.largest < MaxVarint && last.largest+1 == current.smallest {
+				last.largest = current.largest
+				return
+			}
+		}
+		if len(remaining) >= maxECNSentRanges {
+			rangeLimitExceeded = true
+			return
+		}
+		remaining = append(remaining, current)
+	}
+
+	// ACK ranges are descending while ECN mark ranges are ascending. Keep a
+	// cursor at the lowest ACK range that can still overlap the current mark
+	// range; both cursors then move monotonically instead of rescanning every
+	// ACK range for every ECN range.
+	ackIndex := len(ackRanges) - 1
+	for _, sent := range r.ecnPending {
+		if rangeLimitExceeded {
+			break
+		}
+		cursor := sent.smallest
+		consumed := false
+		for ackIndex >= 0 && ackRanges[ackIndex].Largest < cursor {
+			ackIndex--
+		}
+		for i := ackIndex; i >= 0; i-- {
+			if rangeLimitExceeded {
+				break
+			}
+			ack := ackRanges[i]
+			if ack.Smallest > sent.largest {
+				break
+			}
+			lo := cursor
+			if ack.Smallest > lo {
+				lo = ack.Smallest
+			}
+			if lo > cursor {
+				appendRemaining(ecnSentRange{smallest: cursor, largest: lo - 1, codepoint: sent.codepoint})
+			}
+			hi := sent.largest
+			if ack.Largest < hi {
+				hi = ack.Largest
+			}
+			newlyAcked[ecnIndex(sent.codepoint)] += hi - lo + 1
+			if hi == sent.largest {
+				consumed = true
+				break
+			}
+			cursor = hi + 1
+		}
+		if !consumed && cursor <= sent.largest {
+			appendRemaining(ecnSentRange{smallest: cursor, largest: sent.largest, codepoint: sent.codepoint})
+		}
+		for ackIndex >= 0 && ackRanges[ackIndex].Largest <= sent.largest {
+			ackIndex--
+		}
+	}
+	if rangeLimitExceeded {
+		r.ecnScratch = remaining[:0]
+		r.disableECN()
+		return [2]uint64{}
+	}
+	previous := r.ecnPending
+	r.ecnPending = remaining
+	r.ecnScratch = previous[:0]
+	return newlyAcked
+}
+
+func ecnIndex(codepoint uint8) int {
+	if codepoint == 0x01 {
+		return 1
+	}
+	return 0
+}
+
+func (r *Recovery) disableECN() {
+	if r == nil {
+		return
+	}
+	r.ecnState = ECNFailed
+	r.ecnDisabled = true
+	r.ecnAckedPending = [2]uint64{}
+	r.ecnPending = nil
+	r.ecnScratch = r.ecnScratch[:0]
+}
+
 func (r *Recovery) OnAck(frame Frame, receivedAt time.Time, appDataSpace bool) (RecoveryResult, error) {
+	return r.onAck(frame, receivedAt, appDataSpace, true, true)
+}
+
+func (r *Recovery) onAck(frame Frame, receivedAt time.Time, appDataSpace, resetPTOBackoff, handshakeConfirmed bool) (RecoveryResult, error) {
 	var result RecoveryResult
 	if r == nil || frame.Type != uint64(FrameAck) && frame.Type != uint64(FrameAckECN) || len(frame.Ranges) == 0 {
 		return result, ErrMalformedFrame
@@ -222,13 +432,36 @@ func (r *Recovery) OnAck(frame Frame, receivedAt time.Time, appDataSpace bool) (
 			return result, ErrAckUnsentPacket
 		}
 	}
+	newlyAckedECN := r.acknowledgeECNMarks(frame.Ranges)
+	ackedECNSinceReport := newlyAckedECN
+	if !r.ecnDisabled {
+		for i, count := range r.ecnAckedPending {
+			if ^uint64(0)-ackedECNSinceReport[i] < count {
+				ackedECNSinceReport[i] = ^uint64(0)
+			} else {
+				ackedECNSinceReport[i] += count
+			}
+		}
+		r.ecnAckedPending = ackedECNSinceReport
+	}
 	var largestNewlyAcknowledgedNumber uint64
 	var largestNewlyAcknowledgedSentAt time.Time
 	hasLargestNewlyAcknowledged := false
 	hasAckElicitingAcknowledgment := false
+	ackRangeIndex := len(frame.Ranges) - 1
 	for _, number := range r.order {
+		for ackRangeIndex >= 0 && frame.Ranges[ackRangeIndex].Largest < number {
+			ackRangeIndex--
+		}
+		if ackRangeIndex < 0 {
+			break
+		}
+		ackRange := frame.Ranges[ackRangeIndex]
+		if number < ackRange.Smallest {
+			continue
+		}
 		packet, ok := r.sent[number]
-		if !ok || !numberInAckRanges(number, frame.Ranges) {
+		if !ok {
 			continue
 		}
 		delete(r.sent, number)
@@ -264,11 +497,11 @@ func (r *Recovery) OnAck(frame Frame, receivedAt time.Time, appDataSpace bool) (
 		if sample >= 0 {
 			result.RTTSample = sample
 			maxMicros := uint64((time.Duration(1<<63-1) / time.Microsecond) >> r.state.ackDelayExponent)
-			ackDelay := r.state.maxAckDelay
+			ackDelay := time.Duration(1<<63 - 1)
 			if frame.ACKDelay <= maxMicros {
 				ackDelay = time.Duration(frame.ACKDelay<<r.state.ackDelayExponent) * time.Microsecond
 			}
-			if !appDataSpace || ackDelay > r.state.maxAckDelay {
+			if handshakeConfirmed && ackDelay > r.state.maxAckDelay {
 				ackDelay = r.state.maxAckDelay
 			}
 			r.updateRTT(sample, ackDelay, appDataSpace)
@@ -277,20 +510,69 @@ func (r *Recovery) OnAck(frame Frame, receivedAt time.Time, appDataSpace bool) (
 	if r.state.bytesInFlight < 0 {
 		r.state.bytesInFlight = 0
 	}
-	if frame.Ranges[0].Largest > r.largestAcked || !r.hasAcked {
+	ackAdvancesLargest := !r.hasAcked || frame.Ranges[0].Largest > r.largestAcked
+	if ackAdvancesLargest {
 		r.largestAcked, r.hasAcked = frame.Ranges[0].Largest, true
+		if hasLargestNewlyAcknowledged && largestNewlyAcknowledgedNumber == frame.Ranges[0].Largest {
+			r.largestAckedSentAt = largestNewlyAcknowledgedSentAt
+			r.hasLargestAckedSentAt = true
+		}
 	}
-	if len(result.Acknowledged) > 0 {
+	if resetPTOBackoff && len(result.Acknowledged) > 0 {
 		r.state.ptoCount = 0
 	}
-	if frame.Type == uint64(FrameAckECN) && !r.ecnDisabled {
-		if r.hasECN && (frame.ECN[0] < r.lastECN[0] || frame.ECN[1] < r.lastECN[1] || frame.ECN[2] < r.lastECN[2]) {
-			// RFC 9000 §13.4.2.1: ECN counts must not decrease; disable ECN
-			// processing for this space if a peer violates monotonicity.
-			r.ecnDisabled = true
-		} else {
+	if !r.ecnDisabled {
+		markedPacketAcked := newlyAckedECN[0] != 0 || newlyAckedECN[1] != 0
+		missingCounts := frame.Type != uint64(FrameAckECN) && markedPacketAcked
+		invalid := missingCounts
+		if frame.Type == uint64(FrameAckECN) {
+			decreased := r.hasECN && (frame.ECN[0] < r.lastECN[0] || frame.ECN[1] < r.lastECN[1] || frame.ECN[2] < r.lastECN[2])
+			totalECTSent := r.ecnSent[0]
+			if ^uint64(0)-totalECTSent < r.ecnSent[1] {
+				totalECTSent = ^uint64(0)
+			} else {
+				totalECTSent += r.ecnSent[1]
+			}
+			impossible := frame.ECN[0] > r.ecnSent[0] || frame.ECN[1] > r.ecnSent[1] ||
+				frame.ECN[2] > totalECTSent
+			insufficient := false
+			if !decreased {
+				var previous [3]uint64
+				if r.hasECN {
+					previous = r.lastECN
+				}
+				deltaECT0 := frame.ECN[0] - previous[0]
+				deltaECT1 := frame.ECN[1] - previous[1]
+				deltaCE := frame.ECN[2] - previous[2]
+				insufficient = sumLessThan(deltaECT0, deltaCE, ackedECNSinceReport[0]) ||
+					sumLessThan(deltaECT1, deltaCE, ackedECNSinceReport[1])
+			}
+			invalid = invalid || decreased || impossible || insufficient
+		}
+		if invalid {
+			// Reordered ACKs can carry older cumulative counters. RFC 9000
+			// §13.4.2.1 forbids failing ECN validation unless the ACK advances
+			// the largest acknowledged packet number.
+			if ackAdvancesLargest {
+				r.disableECN()
+			}
+		} else if frame.Type == uint64(FrameAckECN) {
+			if r.ecnState == ECNTesting && (ackedECNSinceReport[0] != 0 || ackedECNSinceReport[1] != 0) {
+				r.ecnState = ECNCapable
+			}
+			if r.hasECN && frame.ECN[2] > r.lastECN[2] {
+				// RFC 9002 §B.7 evaluates ECN congestion events using the send
+				// time of the largest acknowledged packet, so repeated CE reports
+				// for packets sent before recovery do not reduce cwnd again.
+				if hasLargestNewlyAcknowledged && largestNewlyAcknowledgedNumber <= frame.Ranges[0].Largest {
+					r.onCongestionLoss(&SentPacket{SentAt: largestNewlyAcknowledgedSentAt, InFlight: true}, receivedAt)
+				} else if frame.Ranges[0].Largest == r.largestAcked && r.hasLargestAckedSentAt {
+					r.onCongestionLoss(&SentPacket{SentAt: r.largestAckedSentAt, InFlight: true}, receivedAt)
+				}
+			}
 			r.lastECN = frame.ECN
 			r.hasECN = true
+			r.ecnAckedPending = [2]uint64{}
 		}
 	}
 	result.Lost = r.detectLost(receivedAt)
@@ -344,7 +626,18 @@ func (r *Recovery) detectLost(now time.Time) []*SentPacket {
 			r.state.bytesInFlight -= int64(packet.Bytes)
 		}
 		lost = append(lost, packet)
-		r.onCongestionLoss(packet, now)
+		// PMTU probe loss indicates a size limit, not congestion. It still
+		// leaves bytes in flight and contributes to PLPMTUD, but must not
+		// reduce cwnd or count toward persistent congestion.
+		if !packet.MTUProbe {
+			r.onCongestionLoss(packet, now)
+		}
+		if !r.ecnDisabled && r.ecnState == ECNTesting && (packet.ECNCodepoint == 0x01 || packet.ECNCodepoint == 0x02) {
+			r.ecnTestingLost++
+			if r.ecnTestingSent >= 10 && r.ecnTestingLost >= r.ecnTestingSent {
+				r.disableECN()
+			}
+		}
 	}
 	if r.state.bytesInFlight < 0 {
 		r.state.bytesInFlight = 0
@@ -361,11 +654,18 @@ func (r *Recovery) lossDelay() time.Duration {
 	if base == 0 {
 		base = DefaultInitialRTT
 	}
-	delay := base * 9 / 8
+	delay := saturatingDurationAdd(base, base/8)
 	if delay < TimerGranularity {
 		return TimerGranularity
 	}
 	return delay
+}
+
+func sumLessThan(a, b, want uint64) bool {
+	if a >= want {
+		return false
+	}
+	return b < want-a
 }
 
 func (r *Recovery) updateRTT(sample, ackDelay time.Duration, appDataSpace bool) {
@@ -387,8 +687,26 @@ func (r *Recovery) updateRTT(sample, ackDelay time.Duration, appDataSpace bool) 
 	if diff < 0 {
 		diff = -diff
 	}
-	r.state.rttVariance = (3*r.state.rttVariance + diff) / 4
-	r.state.smoothedRTT = (7*r.state.smoothedRTT + adjusted) / 8
+	r.state.rttVariance = weightedDuration(r.state.rttVariance, diff, 3, 1)
+	r.state.smoothedRTT = weightedDuration(r.state.smoothedRTT, adjusted, 7, 1)
+}
+
+// weightedDuration computes (a*weightA+b*weightB)/(weightA+weightB) without
+// overflowing the intermediate products. RTT state and weights are nonnegative.
+func weightedDuration(a, b time.Duration, weightA, weightB int64) time.Duration {
+	divisor := weightA + weightB
+	a64, b64 := int64(a), int64(b)
+	whole := a64/divisor*weightA + b64/divisor*weightB
+	remainder := a64%divisor*weightA + b64%divisor*weightB
+	return time.Duration(whole + remainder/divisor)
+}
+
+func saturatingDurationAdd(a, b time.Duration) time.Duration {
+	maximum := time.Duration(1<<63 - 1)
+	if b > 0 && a > maximum-b {
+		return maximum
+	}
+	return a + b
 }
 
 func (r *Recovery) PTO(appDataSpace bool) time.Duration {
@@ -399,20 +717,26 @@ func (r *Recovery) PTO(appDataSpace bool) time.Duration {
 	if srtt == 0 {
 		srtt = DefaultInitialRTT
 	}
-	variance := 4 * r.state.rttVariance
+	maximum := time.Duration(1<<63 - 1)
+	variance := r.state.rttVariance
+	if variance > maximum/4 {
+		variance = maximum
+	} else {
+		variance *= 4
+	}
 	if variance < TimerGranularity {
 		variance = TimerGranularity
 	}
-	pto := srtt + variance
+	pto := saturatingDurationAdd(srtt, variance)
 	if appDataSpace {
-		pto += r.state.maxAckDelay
+		pto = saturatingDurationAdd(pto, r.state.maxAckDelay)
 	}
 	shift := r.state.ptoCount
 	if shift > 16 {
 		shift = 16
 	}
-	if pto > (time.Duration(1<<63-1) >> shift) {
-		return time.Duration(1<<63 - 1)
+	if pto > (maximum >> shift) {
+		return maximum
 	}
 	return pto << shift
 }
@@ -427,6 +751,48 @@ func (r *Recovery) ResetPTO() {
 	if r != nil && r.state != nil {
 		r.state.ptoCount = 0
 	}
+}
+
+// ResetPathState clears path-specific RTT, congestion, and in-flight packet
+// tracking after a validated path change while preserving connection-wide
+// packet-number and cumulative ECN baselines (RFC 9000 §9.4 / §13.4.2.1).
+func (r *Recovery) ResetPathState(maxDatagramSize int) {
+	if r == nil || r.state == nil {
+		return
+	}
+	if maxDatagramSize < DefaultMaxDatagramSize {
+		maxDatagramSize = DefaultMaxDatagramSize
+	}
+	if maxDatagramSize > MaxUDPPayloadSize {
+		maxDatagramSize = MaxUDPPayloadSize
+	}
+	m := int64(maxDatagramSize)
+	clear(r.sent)
+	r.order = r.order[:0]
+	r.hasAckEliciting = false
+	r.lastAckEliciting = time.Time{}
+	r.ecnDisabled = false
+	r.ecnState = ECNTesting
+	r.ecnTestingSent = 0
+	r.ecnTestingLost = 0
+	r.ecnAckedPending = [2]uint64{}
+	r.ecnPending = nil
+	r.ecnScratch = r.ecnScratch[:0]
+	r.state.bytesInFlight = 0
+	r.state.maxDatagramSize = m
+	r.state.minRTT = 0
+	r.state.latestRTT = 0
+	r.state.smoothedRTT = DefaultInitialRTT
+	r.state.rttVariance = DefaultInitialRTT / 2
+	r.state.hasRTTSample = false
+	r.state.cwnd = 10 * m
+	r.state.ssthresh = int64(^uint64(0) >> 1)
+	r.state.recoveryStart = time.Time{}
+	r.state.ptoCount = 0
+	r.state.avoidanceCredit = 0
+	r.state.nextPacedSend = time.Time{}
+	r.state.packetHistory = nil
+	clear(r.state.historyByPacket)
 }
 
 // DiscardPackets removes sent-packet state for a space without rewinding its
@@ -453,8 +819,17 @@ func (r *Recovery) DiscardPackets() {
 	r.order = r.order[:0]
 	r.hasAcked = false
 	r.largestAcked = 0
+	r.largestAckedSentAt = time.Time{}
+	r.hasLargestAckedSentAt = false
 	r.hasAckEliciting = false
 	r.lastAckEliciting = time.Time{}
+	r.ecnDisabled = false
+	r.ecnState = ECNTesting
+	r.ecnTestingSent = 0
+	r.ecnTestingLost = 0
+	r.ecnAckedPending = [2]uint64{}
+	r.ecnPending = nil
+	r.ecnScratch = r.ecnScratch[:0]
 	clear(r.untrackedSent[:])
 	r.state.ptoCount = 0
 }
@@ -551,9 +926,12 @@ func (r *Recovery) OnPacedSend(bytes int, now time.Time) {
 	if rtt <= 0 {
 		rtt = DefaultInitialRTT
 	}
-	interval := time.Duration(float64(rtt) * float64(bytes) / (1.25 * float64(r.state.cwnd)))
-	if interval > 50*time.Millisecond {
+	intervalValue := float64(rtt) * float64(bytes) / (1.25 * float64(r.state.cwnd))
+	interval := time.Duration(0)
+	if intervalValue >= float64(50*time.Millisecond) {
 		interval = 50 * time.Millisecond
+	} else if intervalValue > 0 {
+		interval = time.Duration(intervalValue)
 	}
 	base := now
 	if !r.state.nextPacedSend.IsZero() && r.state.nextPacedSend.After(base) {
@@ -568,6 +946,21 @@ func (r *Recovery) LargestAcked() (uint64, bool) {
 		return 0, false
 	}
 	return r.largestAcked, r.hasAcked
+}
+
+// ECNMarkingEnabled reports whether ACK_ECN validation has disabled ECN for
+// this packet-number space.
+func (r *Recovery) ECNMarkingEnabled() bool {
+	return r != nil && !r.ecnDisabled
+}
+
+// ECNState returns the current RFC 9000 §13.4.1 ECN validation state for this
+// packet-number space.
+func (r *Recovery) ECNState() ECNState {
+	if r == nil {
+		return ECNFailed
+	}
+	return r.ecnState
 }
 
 func (r *Recovery) CongestionWindow() int64 {
@@ -589,19 +982,27 @@ func (r *Recovery) onCongestionAck(packet *SentPacket) {
 	}
 	bytes := packet.Bytes
 	if r.state.cwnd < r.state.ssthresh {
-		r.state.cwnd += int64(bytes)
+		r.state.cwnd = saturatingInt64Add(r.state.cwnd, int64(bytes))
 		return
 	}
-	r.state.avoidanceCredit += int64(bytes) * r.state.maxDatagramSize
+	r.state.avoidanceCredit = saturatingInt64Add(r.state.avoidanceCredit, int64(bytes)*r.state.maxDatagramSize)
 	if r.state.avoidanceCredit >= r.state.cwnd {
 		increment := r.state.avoidanceCredit / r.state.cwnd
-		r.state.cwnd += increment
+		r.state.cwnd = saturatingInt64Add(r.state.cwnd, increment)
 		r.state.avoidanceCredit %= r.state.cwnd
 	}
 }
 
+func saturatingInt64Add(a, b int64) int64 {
+	maximum := int64(^uint64(0) >> 1)
+	if b > 0 && a > maximum-b {
+		return maximum
+	}
+	return a + b
+}
+
 func (r *Recovery) onCongestionLoss(packet *SentPacket, now time.Time) {
-	if packet == nil || !packet.InFlight || !r.state.recoveryStart.IsZero() && !packet.SentAt.After(r.state.recoveryStart) {
+	if packet == nil || packet.MTUProbe || !packet.InFlight || !r.state.recoveryStart.IsZero() && !packet.SentAt.After(r.state.recoveryStart) {
 		return
 	}
 	r.state.recoveryStart = now
@@ -631,7 +1032,7 @@ func (r *Recovery) detectPersistentCongestion(now time.Time) {
 	pruneThrough := -1
 	persistent := false
 	for i, packet := range history {
-		if packet.afterRTTSample && packet.status == congestionPacketLost {
+		if packet.afterRTTSample && packet.status == congestionPacketLost && !packet.mtuProbe {
 			if start < 0 {
 				start = i
 				eligibleLost = 0

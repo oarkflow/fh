@@ -19,9 +19,14 @@ func authenticatedPacketError(err error) error {
 type PacketKeyProvider func(PacketHeader) (*PacketKey, PacketNumberSpaceKind)
 
 // PacketFrameHandler receives a completely parsed packet so malformed later
-// frames cannot leave partially applied stream or connection state. Frame
-// payloads alias OpenedPacket.Payload and are valid only during the callback.
+// frames cannot leave partially applied stream or connection state. The frame
+// slice and payload aliases are valid only during the callback; copy anything
+// that must be retained. PacketProcessor reuses a bounded frame buffer between
+// callbacks.
 type PacketFrameHandler func(OpenedPacket, []Frame) error
+
+const maxReusablePacketFrames = 64
+const maxReusableDatagramPackets = 8
 
 type DatagramResult struct {
 	AuthenticatedPackets int
@@ -42,13 +47,19 @@ type PacketProcessor struct {
 	DestinationCIDLength int
 	AlternateShortKey    func(PacketHeader) *PacketKey
 	spaces               [3]*PacketNumberSpace
+	headerScratch        []PacketHeader
+	frameScratch         []Frame
 }
 
 func NewPacketProcessor(destinationCIDLength int) (*PacketProcessor, error) {
 	if destinationCIDLength < 0 || destinationCIDLength > MaxConnectionIDLength {
 		return nil, ErrMalformedPacket
 	}
-	return &PacketProcessor{DestinationCIDLength: destinationCIDLength}, nil
+	return &PacketProcessor{
+		DestinationCIDLength: destinationCIDLength,
+		headerScratch:        make([]PacketHeader, 0, 2),
+		frameScratch:         make([]Frame, 0, 8),
+	}, nil
 }
 
 func (p *PacketProcessor) PacketNumberSpace(kind PacketNumberSpaceKind) *PacketNumberSpace {
@@ -68,17 +79,41 @@ func (p *PacketProcessor) PacketNumberSpace(kind PacketNumberSpaceKind) *PacketN
 // considered. Retry and Version Negotiation packets are returned to the
 // handshake layer because they have no packet-protection key.
 func (p *PacketProcessor) ProcessDatagram(datagram []byte, receivedAt time.Time, keyFor PacketKeyProvider, handle PacketFrameHandler) (DatagramResult, error) {
-	var result DatagramResult
+	return p.ProcessDatagramWithBuffers(datagram, receivedAt, keyFor, handle, DatagramResult{})
+}
+
+// ProcessDatagramWithBuffers reuses caller-owned result slices while processing
+// a datagram. Supplied slices are cleared before use and must not be shared
+// concurrently. The returned slices remain valid until the caller reuses them.
+func (p *PacketProcessor) ProcessDatagramWithBuffers(datagram []byte, receivedAt time.Time, keyFor PacketKeyProvider, handle PacketFrameHandler, resultBuffer DatagramResult) (DatagramResult, error) {
+	result := resultBuffer
+	result.AuthenticatedPackets = 0
+	result.AckElicitingPackets = 0
+	result.SkippedWithoutKey = 0
+	result.DiscardedPackets = 0
+	result.Duplicates = 0
+	result.TooOld = 0
+	if cap(result.AuthenticatedTypes) != 0 {
+		clear(result.AuthenticatedTypes[:cap(result.AuthenticatedTypes)])
+		result.AuthenticatedTypes = result.AuthenticatedTypes[:0]
+	}
+	if cap(result.Unprotected) != 0 {
+		clear(result.Unprotected[:cap(result.Unprotected)])
+		result.Unprotected = result.Unprotected[:0]
+	}
 	if p == nil || len(datagram) == 0 || keyFor == nil {
 		return result, ErrMalformedPacket
 	}
 	if handle == nil {
 		return result, ErrPacketFrameHandlerRequired
 	}
-	headers, err := ParseDatagram(datagram, p.DestinationCIDLength)
+	previousHeaders := p.headerScratch
+	headers, err := parseDatagramInto(datagram, p.DestinationCIDLength, previousHeaders)
 	if err != nil {
+		p.releaseHeaderScratch(headers, previousHeaders)
 		return result, err
 	}
+	defer p.releaseHeaderScratch(headers, previousHeaders)
 	var firstDCID []byte
 	for index, header := range headers {
 		if index == 0 {
@@ -137,7 +172,8 @@ func (p *PacketProcessor) ProcessDatagram(datagram []byte, receivedAt time.Time,
 		default:
 			return result, authenticatedPacketError(ErrMalformedPacket)
 		}
-		frames := make([]Frame, 0, 4)
+		scratch := p.frameScratch
+		frames := scratch[:0]
 		if len(opened.Payload) == 0 {
 			return result, authenticatedPacketError(ErrMalformedFrame)
 		}
@@ -145,6 +181,7 @@ func (p *PacketProcessor) ProcessDatagram(datagram []byte, receivedAt time.Time,
 			frames = append(frames, frame)
 			return nil
 		}); err != nil {
+			p.releaseFrameScratch(frames, scratch)
 			return result, authenticatedPacketError(err)
 		}
 		ackEliciting := false
@@ -157,8 +194,10 @@ func (p *PacketProcessor) ProcessDatagram(datagram []byte, receivedAt time.Time,
 			}
 		}
 		if err := handle(opened, frames); err != nil {
+			p.releaseFrameScratch(frames, scratch)
 			return result, authenticatedPacketError(err)
 		}
+		p.releaseFrameScratch(frames, scratch)
 		if disposition := space.Record(opened.PacketNumber, ackEliciting, receivedAt); disposition != PacketAccepted {
 			return result, ErrMalformedPacket
 		}
@@ -169,4 +208,22 @@ func (p *PacketProcessor) ProcessDatagram(datagram []byte, receivedAt time.Time,
 		result.AuthenticatedTypes = append(result.AuthenticatedTypes, opened.Header.Type)
 	}
 	return result, nil
+}
+
+func (p *PacketProcessor) releaseFrameScratch(frames, previous []Frame) {
+	clear(frames)
+	if cap(frames) <= maxReusablePacketFrames {
+		p.frameScratch = frames[:0]
+		return
+	}
+	p.frameScratch = previous[:0]
+}
+
+func (p *PacketProcessor) releaseHeaderScratch(headers, previous []PacketHeader) {
+	clear(headers)
+	if cap(headers) <= maxReusableDatagramPackets {
+		p.headerScratch = headers[:0]
+		return
+	}
+	p.headerScratch = previous[:0]
 }

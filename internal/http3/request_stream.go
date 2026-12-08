@@ -8,9 +8,10 @@ var (
 	ErrRequestContentLength = errors.New("http3: request content length mismatch")
 )
 
-// RequestStreamConfig bounds a single request stream. A zero limit selects a
-// conservative default; the connection layer should also enforce aggregate
-// per-connection limits before creating request streams.
+// RequestStreamConfig bounds a single request stream's HTTP content. A zero
+// limit selects a conservative default; CONNECT tunnel bytes are streamed
+// without a cumulative body-size cap. The connection layer should also enforce
+// aggregate per-connection limits before creating request streams.
 type RequestStreamConfig struct {
 	MaxFrameSize          uint64
 	MaxFieldSectionBytes  int
@@ -106,7 +107,7 @@ func (s *RequestStream) Finish() error {
 		s.err = ErrRequestStreamState
 		return s.err
 	}
-	if s.head.HasContentLength && s.bodyBytes != s.head.ContentLength {
+	if s.head.Method != "CONNECT" && s.head.HasContentLength && s.bodyBytes != s.head.ContentLength {
 		s.err = ErrRequestContentLength
 		return s.err
 	}
@@ -145,10 +146,13 @@ func (s *RequestStream) BodyBytes() int64 {
 
 func (s *RequestStream) handleFrame(frame Frame) error {
 	if s.haveTrailers && (frame.Type == FrameHeaders || frame.Type == FrameData) {
-		return ErrRequestStreamState
+		return ErrUnexpectedFrame
 	}
 	switch frame.Type {
 	case FrameHeaders:
+		if s.haveHead && s.head.Method == "CONNECT" {
+			return ErrUnexpectedFrame
+		}
 		fields, err := DecodeFieldSectionWithDecoder(frame.Payload, s.config.MaxFieldSectionBytes, s.config.MaxFields, s.config.QPACKDecoder)
 		if err != nil {
 			return err
@@ -183,15 +187,22 @@ func (s *RequestStream) handleFrame(frame Frame) error {
 		}
 	case FrameData:
 		if !s.haveHead || s.haveTrailers {
-			return ErrRequestStreamState
+			return ErrUnexpectedFrame
 		}
-		if int64(len(frame.Payload)) > s.config.MaxBodyBytes-s.bodyBytes {
-			return ErrRequestBodyTooLarge
+		payloadBytes := int64(len(frame.Payload))
+		if s.head.Method != "CONNECT" {
+			if payloadBytes > s.config.MaxBodyBytes-s.bodyBytes {
+				return ErrRequestBodyTooLarge
+			}
+			if s.head.HasContentLength && payloadBytes > s.head.ContentLength-s.bodyBytes {
+				return ErrRequestContentLength
+			}
 		}
-		if s.head.HasContentLength && int64(len(frame.Payload)) > s.head.ContentLength-s.bodyBytes {
-			return ErrRequestContentLength
+		if payloadBytes > int64(^uint64(0)>>1)-s.bodyBytes {
+			s.bodyBytes = int64(^uint64(0) >> 1)
+		} else {
+			s.bodyBytes += payloadBytes
 		}
-		s.bodyBytes += int64(len(frame.Payload))
 		if s.callbacks.OnData != nil && len(frame.Payload) != 0 {
 			return s.callbacks.OnData(frame.Payload)
 		}

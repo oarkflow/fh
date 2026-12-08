@@ -70,7 +70,18 @@ func (q *ReliableFrameQueue) Enqueue(wire []byte) (uint64, error) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.enqueueLocked(wire)
+	return q.enqueueLocked(wire, false)
+}
+
+// enqueueOwned transfers a freshly allocated immutable frame to the queue.
+// Callers must not retain or mutate wire after this succeeds.
+func (q *ReliableFrameQueue) enqueueOwned(wire []byte) (uint64, error) {
+	if q == nil || len(wire) == 0 {
+		return 0, ErrReliableFrameState
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.enqueueLocked(wire, true)
 }
 
 // EnqueueBatch commits a group of logical frames atomically. It is used for
@@ -93,7 +104,7 @@ func (q *ReliableFrameQueue) EnqueueBatch(wires [][]byte) ([]uint64, error) {
 	}
 	ids := make([]uint64, len(wires))
 	for i, wire := range wires {
-		id, err := q.enqueueLocked(wire)
+		id, err := q.enqueueLocked(wire, false)
 		if err != nil {
 			return nil, err // Capacity and IDs were validated above.
 		}
@@ -102,13 +113,17 @@ func (q *ReliableFrameQueue) EnqueueBatch(wires [][]byte) ([]uint64, error) {
 	return ids, nil
 }
 
-func (q *ReliableFrameQueue) enqueueLocked(wire []byte) (uint64, error) {
+func (q *ReliableFrameQueue) enqueueLocked(wire []byte, owned bool) (uint64, error) {
 	if q.nextID == 0 || q.nextID > MaxVarint || len(q.frames) >= q.maxFrames || len(wire) > q.maxBytes-q.bytes {
 		return 0, ErrReliableQueueFull
 	}
 	id := q.nextID
 	q.nextID++
-	q.frames[id] = &reliableFrame{wire: append([]byte(nil), wire...), queued: true}
+	stored := wire
+	if !owned {
+		stored = append([]byte(nil), wire...)
+	}
+	q.frames[id] = &reliableFrame{wire: stored, queued: true}
 	q.pending = append(q.pending, id)
 	q.bytes += len(wire)
 	return id, nil
@@ -117,15 +132,26 @@ func (q *ReliableFrameQueue) enqueueLocked(wire []byte) (uint64, error) {
 // Pending returns queued frames whose combined wire bytes fit maxBytes. The
 // returned frame bytes alias queue-owned immutable storage until acknowledged.
 func (q *ReliableFrameQueue) Pending(maxBytes int) ([]OutboundFrame, int, error) {
+	frames, total, err := q.PendingInto(nil, maxBytes)
+	if err != nil {
+		return nil, 0, err
+	}
+	return frames, total, nil
+}
+
+// PendingInto fills caller-owned storage with queued frames whose combined
+// wire bytes fit maxBytes. The returned frame bytes alias queue-owned immutable
+// storage until acknowledged; dst must not be shared concurrently.
+func (q *ReliableFrameQueue) PendingInto(dst []OutboundFrame, maxBytes int) ([]OutboundFrame, int, error) {
 	if q == nil {
 		return nil, 0, ErrReliableFrameState
 	}
+	frames := dst[:0]
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if maxBytes <= 0 {
-		return nil, 0, ErrReliableFrameTooLarge
+		return frames, 0, ErrReliableFrameTooLarge
 	}
-	frames := make([]OutboundFrame, 0, 8)
 	total := 0
 	for i := q.pendingAt; i < len(q.pending); i++ {
 		id := q.pending[i]
@@ -135,7 +161,7 @@ func (q *ReliableFrameQueue) Pending(maxBytes int) ([]OutboundFrame, int, error)
 		}
 		if len(frame.wire) > maxBytes-total {
 			if total == 0 {
-				return nil, 0, ErrReliableFrameTooLarge
+				return frames, 0, ErrReliableFrameTooLarge
 			}
 			break
 		}
@@ -302,11 +328,7 @@ func (q *ReliableFrameQueue) RequeueProbeBatch(maxBytes int) bool {
 	if len(ids) == 0 {
 		return false
 	}
-	for i := 1; i < len(ids); i++ {
-		for j := i; j > 0 && ids[j] < ids[j-1]; j-- {
-			ids[j], ids[j-1] = ids[j-1], ids[j]
-		}
-	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	total := 0
 	added := false
 	for _, id := range ids {

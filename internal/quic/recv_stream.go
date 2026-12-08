@@ -15,6 +15,9 @@ var (
 	ErrStreamDataConflict = errors.New("quic: conflicting overlapping stream data")
 )
 
+const maxRecvSegmentsPerStream = 4096
+const maxRecvSegmentsPerConnection = 16384
+
 type StreamResetError struct{ Code uint64 }
 
 func (e StreamResetError) Error() string { return "quic: peer reset stream" }
@@ -24,37 +27,43 @@ type streamSegment struct {
 	data   []byte
 }
 
-// RecvBufferBudget bounds queued stream bytes across one connection. QUIC flow
-// control bounds offsets, but a peer can still spread sparse data across many
-// streams; this budget bounds the memory retained while those gaps are open.
+// RecvBufferBudget bounds queued stream bytes and sparse segment metadata
+// across one connection. QUIC flow control bounds offsets, but a peer can
+// spread sparse data across many streams while gaps remain open.
 type RecvBufferBudget struct {
-	mu       sync.Mutex
-	maximum  int
-	buffered int
+	mu              sync.Mutex
+	maximum         int
+	buffered        int
+	maxSegments     int
+	bufferedSegment int
 }
 
 func NewRecvBufferBudget(maximum int) *RecvBufferBudget {
 	if maximum <= 0 {
 		maximum = 4 << 20
 	}
-	return &RecvBufferBudget{maximum: maximum}
+	return &RecvBufferBudget{maximum: maximum, maxSegments: maxRecvSegmentsPerConnection}
 }
 
-func (b *RecvBufferBudget) reserve(n int) bool {
-	if b == nil || n <= 0 {
+func (b *RecvBufferBudget) reserve(n, segments int) bool {
+	if n < 0 || segments < 0 {
+		return false
+	}
+	if b == nil || n == 0 && segments == 0 {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if n > b.maximum-b.buffered {
+	if n > b.maximum-b.buffered || segments > b.maxSegments-b.bufferedSegment {
 		return false
 	}
 	b.buffered += n
+	b.bufferedSegment += segments
 	return true
 }
 
-func (b *RecvBufferBudget) release(n int) {
-	if b == nil || n <= 0 {
+func (b *RecvBufferBudget) release(n, segments int) {
+	if b == nil || n <= 0 && segments <= 0 {
 		return
 	}
 	b.mu.Lock()
@@ -63,6 +72,11 @@ func (b *RecvBufferBudget) release(n int) {
 	} else {
 		// Keep accounting conservative if an internal invariant is violated.
 		b.buffered = 0
+	}
+	if segments <= b.bufferedSegment {
+		b.bufferedSegment -= segments
+	} else {
+		b.bufferedSegment = 0
 	}
 	b.mu.Unlock()
 }
@@ -91,6 +105,7 @@ type RecvStream struct {
 	stopped      bool
 	buffered     int
 	maxBuffered  int
+	maxSegments  int
 	budget       *RecvBufferBudget
 	readErr      error
 	onRead       func(int, uint64)
@@ -107,7 +122,10 @@ func NewRecvStreamWithBudget(maxOffset uint64, maxBuffered int, budget *RecvBuff
 	if maxBuffered <= 0 {
 		maxBuffered = 1 << 20
 	}
-	return &RecvStream{changed: make(chan struct{}), maxOffset: maxOffset, maxBuffered: maxBuffered, budget: budget}
+	return &RecvStream{
+		changed: make(chan struct{}), maxOffset: maxOffset, maxBuffered: maxBuffered,
+		maxSegments: maxRecvSegmentsPerStream, budget: budget,
+	}
 }
 
 // SetMaxOffset increases the receive limit when flow-control credit is sent.
@@ -285,7 +303,7 @@ func (s *RecvStream) Insert(offset uint64, data []byte, fin bool) error {
 			if partEnd > end {
 				partEnd = end
 			}
-			parts = append(parts, streamSegment{offset: cursor, data: append([]byte(nil), data[int(cursor-start):int(partEnd-start)]...)})
+			parts = append(parts, streamSegment{offset: cursor, data: data[int(cursor-start):int(partEnd-start)]})
 			cursor = partEnd
 		}
 		if cursor < end && oldEnd > cursor {
@@ -310,7 +328,7 @@ func (s *RecvStream) Insert(offset uint64, data []byte, fin bool) error {
 		}
 	}
 	if cursor < end {
-		parts = append(parts, streamSegment{offset: cursor, data: append([]byte(nil), data[int(cursor-start):]...)})
+		parts = append(parts, streamSegment{offset: cursor, data: data[int(cursor-start):]})
 	}
 	added := 0
 	for _, part := range parts {
@@ -319,7 +337,16 @@ func (s *RecvStream) Insert(offset uint64, data []byte, fin bool) error {
 	if added > s.maxBuffered-s.buffered {
 		return ErrStreamBufferLimit
 	}
-	if !s.budget.reserve(added) {
+	oldSegmentCount := len(s.segments)
+	mergedCount := mergedReceiveSegmentCount(s.segments, parts)
+	if mergedCount > s.maxSegments {
+		return ErrStreamBufferLimit
+	}
+	additionalSegments := mergedCount - oldSegmentCount
+	if additionalSegments < 0 {
+		additionalSegments = 0
+	}
+	if !s.budget.reserve(added, additionalSegments) {
 		return ErrStreamBufferLimit
 	}
 	if added == 0 {
@@ -332,8 +359,34 @@ func (s *RecvStream) Insert(offset uint64, data []byte, fin bool) error {
 		s.signalLocked()
 		return nil
 	}
+	if len(parts) == 1 && len(s.segments) != 0 {
+		last := &s.segments[len(s.segments)-1]
+		lastEnd := last.offset + uint64(len(last.data))
+		if lastEnd == parts[0].offset {
+			// The usual in-order receive path can extend its final segment
+			// directly, avoiding a temporary fragment allocation and copy.
+			last.data = append(last.data, parts[0].data...)
+			s.buffered += added
+			if end > s.highestRecv {
+				s.highestRecv = end
+			}
+			if commitFinalSize {
+				s.finalSize, s.hasFinalSize = end, true
+			}
+			s.signalLocked()
+			return nil
+		}
+	}
+	// Payload fragments still alias the decrypted packet buffer. Allocate owned
+	// storage only after overlap validation and all receive budgets accept them.
+	for i := range parts {
+		parts[i].data = append([]byte(nil), parts[i].data...)
+	}
 	s.segments = append(s.segments, parts...)
-	s.sortAndMergeLocked()
+	s.sortAndMergeLocked(oldSegmentCount)
+	if mergedCount < oldSegmentCount {
+		s.budget.release(0, oldSegmentCount-mergedCount)
+	}
 	s.buffered += added
 	if end > s.highestRecv {
 		s.highestRecv = end
@@ -345,8 +398,34 @@ func (s *RecvStream) Insert(offset uint64, data []byte, fin bool) error {
 	return nil
 }
 
-func (s *RecvStream) sortAndMergeLocked() {
-	sort.Slice(s.segments, func(i, j int) bool { return s.segments[i].offset < s.segments[j].offset })
+func mergedReceiveSegmentCount(existing, additions []streamSegment) int {
+	i, j, count := 0, 0, 0
+	var mergedEnd uint64
+	for i < len(existing) || j < len(additions) {
+		var segment streamSegment
+		if j >= len(additions) || i < len(existing) && existing[i].offset <= additions[j].offset {
+			segment = existing[i]
+			i++
+		} else {
+			segment = additions[j]
+			j++
+		}
+		end := segment.offset + uint64(len(segment.data))
+		if count == 0 || segment.offset > mergedEnd {
+			count++
+			mergedEnd = end
+		} else if end > mergedEnd {
+			mergedEnd = end
+		}
+	}
+	return count
+}
+
+func (s *RecvStream) sortAndMergeLocked(existingCount int) {
+	if existingCount > 0 && existingCount < len(s.segments) &&
+		s.segments[existingCount-1].offset > s.segments[existingCount].offset {
+		sort.Slice(s.segments, func(i, j int) bool { return s.segments[i].offset < s.segments[j].offset })
+	}
 	if len(s.segments) < 2 {
 		return
 	}
@@ -362,7 +441,13 @@ func (s *RecvStream) sortAndMergeLocked() {
 		write++
 		s.segments[write] = current
 	}
+	clear(s.segments[write+1:])
 	s.segments = s.segments[:write+1]
+	if cap(s.segments) > 16 && cap(s.segments) > 2*len(s.segments) {
+		compacted := make([]streamSegment, len(s.segments))
+		copy(compacted, s.segments)
+		s.segments = compacted
+	}
 }
 
 func (s *RecvStream) Read(p []byte) (int, error) {
@@ -382,10 +467,16 @@ func (s *RecvStream) Read(p []byte) (int, error) {
 			s.readOffset += uint64(n)
 			readOffset := s.readOffset
 			s.buffered -= n
-			s.budget.release(n)
+			releasedSegments := 0
 			if len(segment.data) == 0 {
+				*segment = streamSegment{}
 				s.segments = s.segments[1:]
+				if len(s.segments) == 0 {
+					s.segments = nil
+				}
+				releasedSegments = 1
 			}
+			s.budget.release(n, releasedSegments)
 			s.signalLocked()
 			s.mu.Unlock()
 			if s.onRead != nil {
@@ -419,10 +510,11 @@ func (s *RecvStream) Discard(err error) {
 		err = io.EOF
 	}
 	released := s.buffered
+	releasedSegments := len(s.segments)
 	s.buffered = 0
 	s.segments = nil
 	s.readErr = err
-	s.budget.release(released)
+	s.budget.release(released, releasedSegments)
 	s.signalLocked()
 	s.mu.Unlock()
 }
@@ -438,11 +530,12 @@ func (s *RecvStream) StopReading(err error) {
 		err = io.ErrClosedPipe
 	}
 	released := s.buffered
+	releasedSegments := len(s.segments)
 	s.buffered = 0
 	s.segments = nil
 	s.stopped = true
 	s.readErr = err
-	s.budget.release(released)
+	s.budget.release(released, releasedSegments)
 	s.signalLocked()
 	s.mu.Unlock()
 }
@@ -466,6 +559,7 @@ func (s *RecvStream) Reset(finalSize, errorCode uint64) error {
 		return nil
 	}
 	released := s.buffered
+	releasedSegments := len(s.segments)
 	s.buffered = 0
 	s.segments = nil
 	s.highestRecv = finalSize
@@ -473,7 +567,7 @@ func (s *RecvStream) Reset(finalSize, errorCode uint64) error {
 	s.hasFinalSize = true
 	s.resetApplied = true
 	s.readErr = StreamResetError{Code: errorCode}
-	s.budget.release(released)
+	s.budget.release(released, releasedSegments)
 	s.signalLocked()
 	return nil
 }

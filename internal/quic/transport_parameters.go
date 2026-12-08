@@ -46,17 +46,17 @@ type TransportParameters struct {
 	InitialMaxStreamsUni            uint64
 	AckDelayExponent                uint64
 	// AckDelayExponentSet preserves an explicitly encoded zero value.
-	AckDelayExponentSet             bool
-	MaxAckDelay                     uint64
+	AckDelayExponentSet bool
+	MaxAckDelay         uint64
 	// MaxAckDelaySet preserves an explicitly encoded zero value.
-	MaxAckDelaySet                  bool
-	DisableActiveMigration          bool
-	PreferredAddress                []byte
-	ActiveConnectionIDLimit         uint64
-	InitialSourceConnectionID       []byte
-	RetrySourceConnectionID         []byte
-	MaxDatagramFrameSize            uint64
-	Other                           map[uint64][]byte
+	MaxAckDelaySet            bool
+	DisableActiveMigration    bool
+	PreferredAddress          []byte
+	ActiveConnectionIDLimit   uint64
+	InitialSourceConnectionID []byte
+	RetrySourceConnectionID   []byte
+	MaxDatagramFrameSize      uint64
+	Other                     map[uint64][]byte
 }
 
 func DefaultServerTransportParameters() TransportParameters {
@@ -85,128 +85,119 @@ func AppendTransportParameters(p TransportParameters) ([]byte, error) {
 	if p.PreferredAddress != nil && !validPreferredAddress(p.PreferredAddress) {
 		return nil, ErrTransportParameter
 	}
-	values := make(map[uint64][]byte, 18+len(p.Other))
-	addScalar := func(id, value uint64) error {
-		b, err := AppendVarint(nil, value)
-		if err == nil {
-			values[id] = b
-		}
-		return err
+	type parameterValue struct {
+		id       uint64
+		scalar   uint64
+		bytes    []byte
+		isScalar bool
+	}
+	values := make([]parameterValue, 0, 18+len(p.Other))
+	addScalar := func(id, value uint64) {
+		values = append(values, parameterValue{id: id, scalar: value, isScalar: true})
 	}
 	if p.OriginalDestinationConnectionID != nil {
-		values[TPOriginalDestinationConnectionID] = append([]byte(nil), p.OriginalDestinationConnectionID...)
+		values = append(values, parameterValue{id: TPOriginalDestinationConnectionID, bytes: p.OriginalDestinationConnectionID})
 	}
 	if p.MaxIdleTimeout != 0 {
-		if err := addScalar(TPMaxIdleTimeout, p.MaxIdleTimeout); err != nil {
-			return nil, err
-		}
+		addScalar(TPMaxIdleTimeout, p.MaxIdleTimeout)
 	}
 	if p.StatelessResetToken != nil {
-		values[TPStatelessResetToken] = append([]byte(nil), p.StatelessResetToken...)
+		values = append(values, parameterValue{id: TPStatelessResetToken, bytes: p.StatelessResetToken})
 	}
 	if p.MaxUDPPayloadSize != 0 {
-		if err := addScalar(TPMaxUDPPayloadSize, p.MaxUDPPayloadSize); err != nil {
-			return nil, err
-		}
+		addScalar(TPMaxUDPPayloadSize, p.MaxUDPPayloadSize)
 	}
 	if p.InitialMaxData != 0 {
-		if err := addScalar(TPInitialMaxData, p.InitialMaxData); err != nil {
-			return nil, err
-		}
+		addScalar(TPInitialMaxData, p.InitialMaxData)
 	}
 	if p.InitialMaxStreamDataBidiLocal != 0 {
-		if err := addScalar(TPInitialMaxStreamDataBidiLocal, p.InitialMaxStreamDataBidiLocal); err != nil {
-			return nil, err
-		}
+		addScalar(TPInitialMaxStreamDataBidiLocal, p.InitialMaxStreamDataBidiLocal)
 	}
 	if p.InitialMaxStreamDataBidiRemote != 0 {
-		if err := addScalar(TPInitialMaxStreamDataBidiRemote, p.InitialMaxStreamDataBidiRemote); err != nil {
-			return nil, err
-		}
+		addScalar(TPInitialMaxStreamDataBidiRemote, p.InitialMaxStreamDataBidiRemote)
 	}
 	if p.InitialMaxStreamDataUni != 0 {
-		if err := addScalar(TPInitialMaxStreamDataUni, p.InitialMaxStreamDataUni); err != nil {
-			return nil, err
-		}
+		addScalar(TPInitialMaxStreamDataUni, p.InitialMaxStreamDataUni)
 	}
 	if p.InitialMaxStreamsBidi != 0 {
-		if err := addScalar(TPInitialMaxStreamsBidi, p.InitialMaxStreamsBidi); err != nil {
-			return nil, err
-		}
+		addScalar(TPInitialMaxStreamsBidi, p.InitialMaxStreamsBidi)
 	}
 	if p.InitialMaxStreamsUni != 0 {
-		if err := addScalar(TPInitialMaxStreamsUni, p.InitialMaxStreamsUni); err != nil {
-			return nil, err
-		}
+		addScalar(TPInitialMaxStreamsUni, p.InitialMaxStreamsUni)
 	}
 	if p.AckDelayExponent != 0 || p.AckDelayExponentSet {
-		if err := addScalar(TPAckDelayExponent, p.AckDelayExponent); err != nil {
-			return nil, err
-		}
+		addScalar(TPAckDelayExponent, p.AckDelayExponent)
 	}
 	if p.MaxAckDelay != 0 || p.MaxAckDelaySet {
-		if err := addScalar(TPMaxAckDelay, p.MaxAckDelay); err != nil {
-			return nil, err
-		}
+		addScalar(TPMaxAckDelay, p.MaxAckDelay)
 	}
 	if p.DisableActiveMigration {
-		values[TPDisableActiveMigration] = nil
+		values = append(values, parameterValue{id: TPDisableActiveMigration})
 	}
 	if p.PreferredAddress != nil {
-		values[TPPreferredAddress] = append([]byte(nil), p.PreferredAddress...)
+		values = append(values, parameterValue{id: TPPreferredAddress, bytes: p.PreferredAddress})
 	}
 	if p.ActiveConnectionIDLimit != 0 {
-		if err := addScalar(TPActiveConnectionIDLimit, p.ActiveConnectionIDLimit); err != nil {
-			return nil, err
-		}
+		addScalar(TPActiveConnectionIDLimit, p.ActiveConnectionIDLimit)
 	}
 	if p.InitialSourceConnectionID != nil {
-		values[TPInitialSourceConnectionID] = append([]byte(nil), p.InitialSourceConnectionID...)
+		values = append(values, parameterValue{id: TPInitialSourceConnectionID, bytes: p.InitialSourceConnectionID})
 	}
 	if p.RetrySourceConnectionID != nil {
-		values[TPRetrySourceConnectionID] = append([]byte(nil), p.RetrySourceConnectionID...)
+		values = append(values, parameterValue{id: TPRetrySourceConnectionID, bytes: p.RetrySourceConnectionID})
 	}
 	if p.MaxDatagramFrameSize != 0 {
-		if err := addScalar(TPMaxDatagramFrameSize, p.MaxDatagramFrameSize); err != nil {
-			return nil, err
-		}
+		addScalar(TPMaxDatagramFrameSize, p.MaxDatagramFrameSize)
 	}
 	for id, value := range p.Other {
 		if isKnownTransportParameter(id) {
 			return nil, ErrDuplicateTransportParameter
 		}
-		values[id] = append([]byte(nil), value...)
+		values = append(values, parameterValue{id: id, bytes: value})
 	}
-	ids := make([]uint64, 0, len(values))
-	for id, value := range values {
-		if len(value) > 0 && (id == TPOriginalDestinationConnectionID || id == TPInitialSourceConnectionID || id == TPRetrySourceConnectionID) && len(value) > MaxConnectionIDLength {
+	for _, parameter := range values {
+		if !parameter.isScalar && len(parameter.bytes) > MaxConnectionIDLength &&
+			(parameter.id == TPOriginalDestinationConnectionID || parameter.id == TPInitialSourceConnectionID || parameter.id == TPRetrySourceConnectionID) {
 			return nil, ErrTransportParameter
 		}
-		if id == TPStatelessResetToken && len(value) != 16 {
+		if parameter.id == TPStatelessResetToken && len(parameter.bytes) != 16 {
 			return nil, ErrTransportParameter
 		}
-		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	out := make([]byte, 0, len(ids)*5)
-	for _, id := range ids {
+	sort.Slice(values, func(i, j int) bool { return values[i].id < values[j].id })
+	out := make([]byte, 0, len(values)*5)
+	for _, parameter := range values {
 		var err error
-		out, err = AppendVarint(out, id)
+		out, err = AppendVarint(out, parameter.id)
 		if err != nil {
 			return nil, err
 		}
-		out, err = AppendVarint(out, uint64(len(values[id])))
+		if parameter.isScalar {
+			var scalar [8]byte
+			encoded, encodeErr := AppendVarint(scalar[:0], parameter.scalar)
+			if encodeErr != nil {
+				return nil, encodeErr
+			}
+			out, err = AppendVarint(out, uint64(len(encoded)))
+			if err == nil {
+				out = append(out, encoded...)
+			}
+		} else {
+			out, err = AppendVarint(out, uint64(len(parameter.bytes)))
+			if err == nil {
+				out = append(out, parameter.bytes...)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, values[id]...)
 	}
 	return out, nil
 }
 
 func ParseTransportParameters(data []byte) (TransportParameters, error) {
-	p := TransportParameters{Other: make(map[uint64][]byte)}
-	seen := make(map[uint64]struct{}, 16)
+	var p TransportParameters
+	var seenLow uint64
 	for len(data) > 0 {
 		id, rest, err := ReadVarint(data)
 		if err != nil {
@@ -218,10 +209,15 @@ func ParseTransportParameters(data []byte) (TransportParameters, error) {
 		}
 		n := int(length)
 		value, data = value[:n], value[n:]
-		if _, ok := seen[id]; ok {
+		if id < 64 {
+			bit := uint64(1) << id
+			if seenLow&bit != 0 {
+				return TransportParameters{}, ErrDuplicateTransportParameter
+			}
+			seenLow |= bit
+		} else if _, ok := p.Other[id]; ok {
 			return TransportParameters{}, ErrDuplicateTransportParameter
 		}
-		seen[id] = struct{}{}
 		readScalar := func(dst *uint64) bool {
 			v, tail, e := ReadVarint(value)
 			if e != nil || len(tail) != 0 {
@@ -312,19 +308,22 @@ func ParseTransportParameters(data []byte) (TransportParameters, error) {
 				return TransportParameters{}, ErrTransportParameter
 			}
 		default:
+			if p.Other == nil {
+				p.Other = make(map[uint64][]byte)
+			}
 			p.Other[id] = append([]byte(nil), value...)
 		}
 	}
-	if _, ok := seen[TPInitialSourceConnectionID]; !ok {
+	if seenLow&(uint64(1)<<TPInitialSourceConnectionID) == 0 {
 		return TransportParameters{}, ErrMissingTransportParameter
 	}
 	if p.MaxUDPPayloadSize == 0 {
 		p.MaxUDPPayloadSize = 65527
 	}
-	if _, ok := seen[TPAckDelayExponent]; !ok {
+	if seenLow&(uint64(1)<<TPAckDelayExponent) == 0 {
 		p.AckDelayExponent = 3
 	}
-	if _, ok := seen[TPMaxAckDelay]; !ok {
+	if seenLow&(uint64(1)<<TPMaxAckDelay) == 0 {
 		p.MaxAckDelay = 25
 	}
 	if p.ActiveConnectionIDLimit == 0 {
@@ -337,14 +336,20 @@ func (p TransportParameters) ValidateServer(originalDestinationCID, retrySourceC
 	if p.InitialSourceConnectionID == nil {
 		return ErrMissingTransportParameter
 	}
+	if p.OriginalDestinationConnectionID == nil {
+		return ErrMissingTransportParameter
+	}
 	if !bytes.Equal(p.InitialSourceConnectionID, initialSourceCID) {
 		return ErrTransportParameter
 	}
 	if !bytes.Equal(p.OriginalDestinationConnectionID, originalDestinationCID) {
 		return ErrTransportParameter
 	}
-	if retrySourceCID == nil && p.RetrySourceConnectionID != nil ||
-		retrySourceCID != nil && !bytes.Equal(p.RetrySourceConnectionID, retrySourceCID) {
+	if retrySourceCID == nil {
+		if p.RetrySourceConnectionID != nil {
+			return ErrTransportParameter
+		}
+	} else if p.RetrySourceConnectionID == nil || !bytes.Equal(p.RetrySourceConnectionID, retrySourceCID) {
 		return ErrTransportParameter
 	}
 	return nil
@@ -383,5 +388,7 @@ func validPreferredAddress(value []byte) bool {
 		return false
 	}
 	cidLen := int(value[24])
-	return cidLen <= MaxConnectionIDLength && len(value) == 25+cidLen+16
+	// A preferred address must provide a usable connection ID; zero-length
+	// connection IDs are not valid in this transport parameter.
+	return cidLen > 0 && cidLen <= MaxConnectionIDLength && len(value) == 25+cidLen+16
 }

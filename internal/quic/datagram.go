@@ -21,10 +21,22 @@ type OpenedPacket struct {
 // packets can be coalesced; a short-header packet, when present, consumes the
 // remainder because its length is not encoded in the header.
 func ParseDatagram(datagram []byte, destinationCIDLength int) ([]PacketHeader, error) {
-	if len(datagram) == 0 {
-		return nil, ErrMalformedPacket
+	packets, err := parseDatagramInto(datagram, destinationCIDLength, nil)
+	if err != nil {
+		return nil, err
 	}
-	packets := make([]PacketHeader, 0, 2)
+	return packets, nil
+}
+
+func parseDatagramInto(datagram []byte, destinationCIDLength int, packets []PacketHeader) ([]PacketHeader, error) {
+	if packets == nil {
+		packets = make([]PacketHeader, 0, 2)
+	} else {
+		packets = packets[:0]
+	}
+	if len(datagram) == 0 {
+		return packets, ErrMalformedPacket
+	}
 	for offset := 0; offset < len(datagram); {
 		remaining := datagram[offset:]
 		var header PacketHeader
@@ -32,7 +44,7 @@ func ParseDatagram(datagram []byte, destinationCIDLength int) ([]PacketHeader, e
 		if remaining[0]&0x80 == 0 {
 			header, err = ParseShortPacketHeader(remaining, destinationCIDLength)
 			if err != nil {
-				return nil, err
+				return packets, err
 			}
 			header.PacketStart = offset
 			header.PacketNumberOffset += offset
@@ -42,10 +54,10 @@ func ParseDatagram(datagram []byte, destinationCIDLength int) ([]PacketHeader, e
 		}
 		header, err = ParsePacketHeader(remaining)
 		if err != nil {
-			return nil, err
+			return packets, err
 		}
 		if header.PacketLength <= 0 || header.PacketLength > len(remaining) {
-			return nil, ErrPacketBoundary
+			return packets, ErrPacketBoundary
 		}
 		header.PacketStart = offset
 		header.PacketNumberOffset += offset
@@ -53,7 +65,7 @@ func ParseDatagram(datagram []byte, destinationCIDLength int) ([]PacketHeader, e
 		packets = append(packets, header)
 		if header.Type == PacketRetry || header.Type == PacketVersionNegotiation {
 			if header.PacketLength != len(remaining) {
-				return nil, ErrPacketBoundary
+				return packets, ErrPacketBoundary
 			}
 			return packets, nil
 		}

@@ -410,6 +410,7 @@ func (m *StreamManager) SetMaxStreamsBidi(max uint64) {
 	m.mu.Lock()
 	if max > m.maxStreamsBidi && max <= 1<<60 {
 		m.maxStreamsBidi = max
+		m.pendingMaxStreamsBidi = true
 	}
 	m.mu.Unlock()
 }
@@ -421,6 +422,7 @@ func (m *StreamManager) SetMaxStreamsUni(max uint64) {
 	m.mu.Lock()
 	if max > m.maxStreamsUni && max <= 1<<60 {
 		m.maxStreamsUni = max
+		m.pendingMaxStreamsUni = true
 	}
 	m.mu.Unlock()
 }
@@ -458,19 +460,17 @@ func (m *StreamManager) SetStreamMaxData(streamID, maximum uint64) error {
 	if m == nil || maximum > MaxVarint {
 		return ErrTransportParameter
 	}
-	stream, ok := m.Stream(streamID)
-	if !ok {
-		return ErrStreamState
-	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.closed != nil {
-		err := m.closed
-		m.mu.Unlock()
-		return err
+		return m.closed
+	}
+	stream := m.streams[streamID]
+	if stream == nil {
+		return ErrStreamState
 	}
 	stream.SetMaxOffset(maximum)
 	m.pendingStreamData[streamID] = stream.MaxOffset()
-	m.mu.Unlock()
 	return nil
 }
 
@@ -485,6 +485,9 @@ func (m *StreamManager) DrainFlowControlUpdates() []Frame {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed != nil {
+		return nil
+	}
+	if !m.pendingMaxData && !m.pendingMaxStreamsBidi && !m.pendingMaxStreamsUni && len(m.pendingStreamData) == 0 {
 		return nil
 	}
 	updates := make([]Frame, 0, len(m.pendingStreamData)+3)

@@ -3,6 +3,8 @@ package http3
 
 import (
 	"errors"
+	"fmt"
+	"sort"
 
 	"github.com/oarkflow/fh/internal/quic"
 )
@@ -52,10 +54,20 @@ const (
 var (
 	ErrMalformedFrame   = errors.New("http3: malformed frame")
 	ErrFrameTooLarge    = errors.New("http3: frame exceeds configured limit")
+	ErrFrameLimit       = errors.New("http3: frame exceeds local processing limit")
 	ErrUnexpectedFrame  = errors.New("http3: frame is not permitted in this context")
 	ErrDuplicateSetting = errors.New("http3: duplicate setting identifier")
 	ErrReservedSetting  = errors.New("http3: reserved setting identifier")
 )
+
+func frameLimitError() error {
+	// Preserve ErrFrameTooLarge for callers that already classify size-limit
+	// failures, while distinguishing frame buffering limits from field-section
+	// limits so endpoints can use H3_EXCESSIVE_LOAD for the former.
+	return fmt.Errorf("%w: %w", ErrFrameLimit, ErrFrameTooLarge)
+}
+
+const maxRetainedFrameDecoderBuffer = 64 << 10
 
 type Frame struct {
 	Type    uint64
@@ -95,7 +107,7 @@ func (d *FrameDecoder) Feed(chunk []byte, fn func(Frame) error) error {
 				return err
 			}
 			if consumed == 0 {
-				return ErrFrameTooLarge
+				return frameLimitError()
 			}
 			room = maxBuffered - len(d.buffer)
 		}
@@ -136,7 +148,7 @@ func (d *FrameDecoder) decodeBuffered(fn func(Frame) error) (int, error) {
 			break
 		}
 		if length > d.maxFrame {
-			return consumed, ErrFrameTooLarge
+			return consumed, frameLimitError()
 		}
 		if length > uint64(len(payload)) {
 			break
@@ -152,9 +164,22 @@ func (d *FrameDecoder) decodeBuffered(fn func(Frame) error) (int, error) {
 }
 
 func (d *FrameDecoder) compact(consumed int) {
-	if consumed > 0 {
-		copy(d.buffer, d.buffer[consumed:])
-		d.buffer = d.buffer[:len(d.buffer)-consumed]
+	if consumed <= 0 {
+		return
+	}
+	remaining := len(d.buffer) - consumed
+	if remaining == 0 {
+		if cap(d.buffer) > maxRetainedFrameDecoderBuffer {
+			d.buffer = nil
+		} else {
+			d.buffer = d.buffer[:0]
+		}
+		return
+	}
+	copy(d.buffer, d.buffer[consumed:])
+	d.buffer = d.buffer[:remaining]
+	if cap(d.buffer)-len(d.buffer) > maxRetainedFrameDecoderBuffer {
+		d.buffer = append([]byte(nil), d.buffer...)
 	}
 }
 
@@ -196,7 +221,7 @@ func ParseFrames(src []byte, maxFrame uint64, fn func(Frame) error) error {
 			return ErrMalformedFrame
 		}
 		if maxFrame > 0 && length > maxFrame {
-			return ErrFrameTooLarge
+			return frameLimitError()
 		}
 		n := int(length)
 		if err := fn(Frame{Type: typ, Length: length, Payload: body[:n]}); err != nil {
@@ -246,8 +271,8 @@ const (
 // stream. The caller must enforce that SETTINGS is the first control frame and
 // appears only once. Unknown extension settings are preserved.
 func ParseSettings(payload []byte) (Settings, error) {
-	settings := Settings{Other: make(map[uint64]uint64)}
-	seen := make(map[uint64]struct{}, 8)
+	var settings Settings
+	var seenLow uint64
 	for len(payload) > 0 {
 		id, rest, err := quic.ReadVarint(payload)
 		if err != nil {
@@ -257,10 +282,15 @@ func ParseSettings(payload []byte) (Settings, error) {
 		if err != nil {
 			return Settings{}, ErrMalformedFrame
 		}
-		if _, ok := seen[id]; ok {
+		if id < 64 {
+			bit := uint64(1) << id
+			if seenLow&bit != 0 {
+				return Settings{}, ErrDuplicateSetting
+			}
+			seenLow |= bit
+		} else if _, ok := settings.Other[id]; ok {
 			return Settings{}, ErrDuplicateSetting
 		}
-		seen[id] = struct{}{}
 		payload = rest
 		switch id {
 		case 0x02, SettingMaxConcurrentStreams, SettingInitialWindowSize, SettingMaxFrameSize:
@@ -282,6 +312,9 @@ func ParseSettings(payload []byte) (Settings, error) {
 			}
 			settings.H3Datagram = value == 1
 		default:
+			if settings.Other == nil {
+				settings.Other = make(map[uint64]uint64)
+			}
 			settings.Other[id] = value
 		}
 	}
@@ -289,46 +322,42 @@ func ParseSettings(payload []byte) (Settings, error) {
 }
 
 func AppendSettings(settings Settings) ([]byte, error) {
-	ids := make([]uint64, 0, 5+len(settings.Other))
-	values := make(map[uint64]uint64, 5+len(settings.Other))
+	type settingValue struct {
+		id    uint64
+		value uint64
+	}
+	values := make([]settingValue, 0, 5+len(settings.Other))
 	if settings.QPACKMaxTableCapacity > 0 {
-		values[SettingQPACKMaxTableCapacity] = settings.QPACKMaxTableCapacity
+		values = append(values, settingValue{SettingQPACKMaxTableCapacity, settings.QPACKMaxTableCapacity})
 	}
 	if settings.MaxFieldSectionSize > 0 {
-		values[SettingMaxFieldSectionSize] = settings.MaxFieldSectionSize
+		values = append(values, settingValue{SettingMaxFieldSectionSize, settings.MaxFieldSectionSize})
 	}
 	if settings.QPACKBlockedStreams > 0 {
-		values[SettingQPACKBlockedStreams] = settings.QPACKBlockedStreams
+		values = append(values, settingValue{SettingQPACKBlockedStreams, settings.QPACKBlockedStreams})
 	}
 	if settings.EnableConnectProtocol {
-		values[SettingEnableConnectProtocol] = 1
+		values = append(values, settingValue{SettingEnableConnectProtocol, 1})
 	}
 	if settings.H3Datagram {
-		values[SettingH3Datagram] = 1
+		values = append(values, settingValue{SettingH3Datagram, 1})
 	}
 	for id, value := range settings.Other {
 		if id == 0x02 || id == SettingMaxConcurrentStreams || id == SettingInitialWindowSize || id == SettingMaxFrameSize || id == SettingQPACKMaxTableCapacity || id == SettingMaxFieldSectionSize || id == SettingQPACKBlockedStreams || id == SettingEnableConnectProtocol || id == SettingH3Datagram {
 			return nil, ErrReservedSetting
 		}
-		values[id] = value
-	}
-	for id := range values {
-		ids = append(ids, id)
+		values = append(values, settingValue{id, value})
 	}
 	// Stable ordering makes SETTINGS packets reproducible and easier to inspect.
-	for i := 1; i < len(ids); i++ {
-		for j := i; j > 0 && ids[j] < ids[j-1]; j-- {
-			ids[j], ids[j-1] = ids[j-1], ids[j]
-		}
-	}
-	payload := make([]byte, 0, len(ids)*4)
-	for _, id := range ids {
+	sort.Slice(values, func(i, j int) bool { return values[i].id < values[j].id })
+	payload := make([]byte, 0, len(values)*4)
+	for _, setting := range values {
 		var err error
-		payload, err = quic.AppendVarint(payload, id)
+		payload, err = quic.AppendVarint(payload, setting.id)
 		if err != nil {
 			return nil, err
 		}
-		payload, err = quic.AppendVarint(payload, values[id])
+		payload, err = quic.AppendVarint(payload, setting.value)
 		if err != nil {
 			return nil, err
 		}

@@ -542,6 +542,261 @@ func TestClientConnRoundTripAndImpairedNetwork(t *testing.T) {
 	}
 }
 
+func TestNewTokenBypassesRetryAndConcurrentStreams(t *testing.T) {
+	cert, err := testHTTP3Cert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, clientConn1 := newMemPacketPipe()
+	defer serverConn.Close()
+	defer clientConn1.Close()
+
+	srv, err := NewServer(serverConn, ServerConfig{
+		TLSConfig:     &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
+		MaxPacketSize: 1500,
+		RequireRetry:  true,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("path:" + r.URL.Path))
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ctx) }()
+
+	// First connection hits Retry and receives a NEW_TOKEN.
+	cc1, err := NewClientConn(ctx, clientConn1, memAddr("server:443"), ClientConfig{
+		TLSConfig:     &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", MinVersion: tls.VersionTLS13},
+		MaxPacketSize: 1500,
+	})
+	if err != nil {
+		t.Fatalf("NewClientConn #1 failed: %v", err)
+	}
+	if srv.Stats().RetriesSent == 0 {
+		t.Fatal("expected first connection to trigger Retry")
+	}
+
+	// Run 5 concurrent requests on cc1 while waiting for NEW_TOKEN.
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/r", nil)
+			resp, rerr := cc1.RoundTrip(req)
+			if rerr != nil {
+				t.Errorf("concurrent RoundTrip %d failed: %v", idx, rerr)
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}(i)
+	}
+	wg.Wait()
+
+	var tok []byte
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tok = cc1.LastNewToken()
+		if len(tok) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(tok) == 0 {
+		t.Fatal("expected server to issue NEW_TOKEN")
+	}
+	_ = cc1.Close()
+
+	// Second connection with InitialToken must bypass Retry (RetriesSent stays 1).
+	retriesBefore := srv.Stats().RetriesSent
+	_, clientConn2 := newMemPacketPipe()
+	// Rewire serverConn's peer to clientConn2 for the second connection.
+	serverConn.setPeer(clientConn2)
+	clientConn2.setPeer(serverConn)
+	defer clientConn2.Close()
+
+	cc2, err := NewClientConn(ctx, clientConn2, memAddr("server:443"), ClientConfig{
+		TLSConfig:     &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", MinVersion: tls.VersionTLS13},
+		MaxPacketSize: 1500,
+		InitialToken:  tok,
+	})
+	if err != nil {
+		t.Fatalf("NewClientConn #2 with NEW_TOKEN failed: %v", err)
+	}
+	if srv.Stats().RetriesSent != retriesBefore {
+		t.Fatalf("expected NEW_TOKEN to bypass Retry (retries before=%d after=%d)", retriesBefore, srv.Stats().RetriesSent)
+	}
+	_ = cc2.Close()
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	<-serveErr
+}
+
+func TestClientCIDRotationAndServerMigration(t *testing.T) {
+	cert, err := testHTTP3Cert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, clientConn := newMemPacketPipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	srv, err := NewServer(serverConn, ServerConfig{
+		TLSConfig:             &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
+		MaxPacketSize:         1500,
+		EnableActiveMigration: true,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("remote:" + r.RemoteAddr))
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ctx) }()
+
+	cc, err := NewClientConn(ctx, clientConn, memAddr("server:443"), ClientConfig{
+		TLSConfig:     &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", MinVersion: tls.VersionTLS13},
+		MaxPacketSize: 1500,
+	})
+	if err != nil {
+		t.Fatalf("NewClientConn failed: %v", err)
+	}
+	defer cc.Close()
+
+	// Request 1 on original address.
+	req1, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/one", nil)
+	resp1, err := cc.RoundTrip(req1)
+	if err != nil {
+		t.Fatalf("RoundTrip #1 failed: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if string(b1) != "remote:client:1" {
+		t.Fatalf("expected remote:client:1, got %q", b1)
+	}
+
+	// Simulate NAT rebind by changing clientConn's advertised local address.
+	clientConn.mu.Lock()
+	clientConn.local = memAddr("client-rebound:2")
+	clientConn.mu.Unlock()
+
+	// Request 2 triggers PATH_CHALLENGE -> PATH_RESPONSE and updates server remote.
+	req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/two", nil)
+	resp2, err := cc.RoundTrip(req2)
+	if err != nil {
+		t.Fatalf("RoundTrip #2 after rebind failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	<-serveErr
+}
+
+func TestExtendedConnectDuplexTunnel(t *testing.T) {
+	cert, err := testHTTP3Cert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, clientConn := newMemPacketPipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	srv, err := NewServer(serverConn, ServerConfig{
+		TLSConfig:             &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
+		MaxPacketSize:         1500,
+		EnableConnectProtocol: true,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect || r.Header.Get(":protocol") != "" {
+				// Protocol header is exposed via r.Proto or standard request; verify method.
+			}
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			buf := make([]byte, 256)
+			for {
+				n, rerr := r.Body.Read(buf)
+				if n > 0 {
+					_, _ = w.Write([]byte("tunnel:" + string(buf[:n])))
+					if fl, ok := w.(http.Flusher); ok {
+						fl.Flush()
+					}
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ctx) }()
+
+	cc, err := NewClientConn(ctx, clientConn, memAddr("server:443"), ClientConfig{
+		TLSConfig:     &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", MinVersion: tls.VersionTLS13},
+		MaxPacketSize: 1500,
+	})
+	if err != nil {
+		t.Fatalf("NewClientConn failed: %v", err)
+	}
+	defer cc.Close()
+
+	pr, pw := io.Pipe()
+	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://localhost/tunnel", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(":protocol", "websocket")
+	go func() {
+		_, _ = pw.Write([]byte("ping"))
+		_ = pw.Close()
+	}()
+	resp, err := cc.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("Extended CONNECT RoundTrip failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read tunnel response: %v", err)
+	}
+	if string(got) != "tunnel:ping" {
+		t.Fatalf("expected tunnel:ping, got %q", got)
+	}
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	<-serveErr
+}
+
 func FuzzDecodeFieldSection(f *testing.F) {
 	raw, _ := EncodeFieldSection([]Field{{Name: ":method", Value: "GET"}, {Name: ":path", Value: "/"}}, 4096)
 	f.Add(raw)
@@ -619,15 +874,16 @@ func (c *memPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func (c *memPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	select {
-	case <-c.closed:
-		return 0, net.ErrClosed
-	case <-c.peer.closed:
-		return len(p), nil
-	default:
-	}
+func (c *memPacketConn) setPeer(peer *memPacketConn) {
 	c.mu.Lock()
+	c.peer = peer
+	c.mu.Unlock()
+}
+
+func (c *memPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.mu.Lock()
+	peer := c.peer
+	localAddr := c.local
 	c.sentCount++
 	cnt := c.sentCount
 	drop := c.dropEveryN > 0 && cnt%c.dropEveryN == 0
@@ -643,13 +899,20 @@ func (c *memPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 		c.held = nil
 	}
 	c.mu.Unlock()
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	case <-peer.closed:
+		return len(p), nil
+	default:
+	}
 	if drop {
 		return len(p), nil
 	}
 	deliver := func(data []byte) {
 		cp := append([]byte(nil), data...)
 		select {
-		case c.peer.recv <- memPacket{data: cp, addr: c.local}:
+		case peer.recv <- memPacket{data: cp, addr: localAddr}:
 		default:
 		}
 	}

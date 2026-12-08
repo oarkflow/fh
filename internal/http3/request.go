@@ -1,11 +1,15 @@
 package http3
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/url"
 	"strings"
 )
 
 var ErrMalformedRequest = errors.New("http3: malformed request")
+var ErrExtendedConnectNotEnabled = errors.New("http3: peer did not enable extended CONNECT")
 
 type RequestHead struct {
 	Method           string
@@ -18,9 +22,28 @@ type RequestHead struct {
 	HasContentLength bool
 }
 
+type extendedConnectProtocolKey struct{}
+
+// ExtendedConnectProtocol returns the protocol token from an Extended CONNECT
+// request. It returns false for ordinary requests and classic CONNECT.
+func ExtendedConnectProtocol(request *http.Request) (string, bool) {
+	if request == nil {
+		return "", false
+	}
+	protocol, ok := request.Context().Value(extendedConnectProtocolKey{}).(string)
+	return protocol, ok
+}
+
+func withExtendedConnectProtocol(ctx context.Context, protocol string) context.Context {
+	if protocol == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, extendedConnectProtocolKey{}, protocol)
+}
+
 func DecodeRequestHead(fields []Field, enableExtendedConnect bool) (RequestHead, error) {
 	var head RequestHead
-	seenPseudo := make(map[string]struct{}, 5)
+	var seenPseudo uint8
 	regularSeen := false
 	var host string
 	hostSeen := false
@@ -33,20 +56,36 @@ func DecodeRequestHead(fields []Field, enableExtendedConnect bool) (RequestHead,
 			if regularSeen {
 				return RequestHead{}, ErrMalformedRequest
 			}
-			if _, ok := seenPseudo[field.Name]; ok {
-				return RequestHead{}, ErrMalformedRequest
-			}
-			seenPseudo[field.Name] = struct{}{}
 			switch field.Name {
 			case ":method":
+				if seenPseudo&1 != 0 {
+					return RequestHead{}, ErrMalformedRequest
+				}
+				seenPseudo |= 1
 				head.Method = field.Value
 			case ":scheme":
+				if seenPseudo&2 != 0 {
+					return RequestHead{}, ErrMalformedRequest
+				}
+				seenPseudo |= 2
 				head.Scheme = field.Value
 			case ":authority":
+				if seenPseudo&4 != 0 {
+					return RequestHead{}, ErrMalformedRequest
+				}
+				seenPseudo |= 4
 				head.Authority = field.Value
 			case ":path":
+				if seenPseudo&8 != 0 {
+					return RequestHead{}, ErrMalformedRequest
+				}
+				seenPseudo |= 8
 				head.Path = field.Value
 			case ":protocol":
+				if seenPseudo&16 != 0 {
+					return RequestHead{}, ErrMalformedRequest
+				}
+				seenPseudo |= 16
 				head.Protocol = field.Value
 			default:
 				return RequestHead{}, ErrMalformedRequest
@@ -79,22 +118,39 @@ func DecodeRequestHead(fields []Field, enableExtendedConnect bool) (RequestHead,
 	if !validHTTPToken(head.Method) {
 		return RequestHead{}, ErrMalformedRequest
 	}
+	if head.Method == "CONNECT" && seenPseudo&4 == 0 {
+		// Both classic and extended CONNECT identify their target using the
+		// :authority pseudo-header; Host cannot substitute for it.
+		return RequestHead{}, ErrMalformedRequest
+	}
+	if seenPseudo&4 != 0 && head.Authority == "" {
+		return RequestHead{}, ErrMalformedRequest
+	}
 	if hostSeen && host == "" {
 		return RequestHead{}, ErrMalformedRequest
 	}
 	if hostSeen {
-		if head.Authority != "" && !strings.EqualFold(host, head.Authority) {
+		if !validRequestAuthority(host, false, false) {
+			return RequestHead{}, ErrMalformedRequest
+		}
+		if head.Authority != "" && host != head.Authority {
 			return RequestHead{}, ErrMalformedRequest
 		}
 		if head.Authority == "" {
 			head.Authority = host
 		}
 	}
-	if head.Protocol != "" && !validHTTPToken(head.Protocol) {
+	protocolPresent := seenPseudo&16 != 0
+	allowAuthorityUserInfo := head.Scheme != "" && !strings.EqualFold(head.Scheme, "http") &&
+		!strings.EqualFold(head.Scheme, "https") && !(head.Method == "CONNECT" && !protocolPresent)
+	if head.Authority != "" && !validRequestAuthority(head.Authority, head.Method == "CONNECT" && !protocolPresent, allowAuthorityUserInfo) {
+		return RequestHead{}, ErrMalformedRequest
+	}
+	if protocolPresent && !validHTTPToken(head.Protocol) {
 		return RequestHead{}, ErrMalformedRequest
 	}
 	if head.Method == "CONNECT" {
-		if head.Protocol == "" {
+		if !protocolPresent {
 			if head.Authority == "" || head.Scheme != "" || head.Path != "" {
 				return RequestHead{}, ErrMalformedRequest
 			}
@@ -102,12 +158,15 @@ func DecodeRequestHead(fields []Field, enableExtendedConnect bool) (RequestHead,
 			return RequestHead{}, ErrMalformedRequest
 		}
 	} else {
-		if head.Protocol != "" || head.Scheme == "" || head.Path == "" {
+		if protocolPresent || head.Scheme == "" || head.Path == "" {
 			return RequestHead{}, ErrMalformedRequest
 		}
 	}
-	if head.Scheme != "" && head.Scheme != "http" && head.Scheme != "https" {
-		return RequestHead{}, ErrMalformedRequest
+	if head.Scheme != "" {
+		if !validURIScheme(head.Scheme) {
+			return RequestHead{}, ErrMalformedRequest
+		}
+		head.Scheme = strings.ToLower(head.Scheme)
 	}
 	if (head.Scheme == "http" || head.Scheme == "https") && head.Authority == "" {
 		return RequestHead{}, ErrMalformedRequest
@@ -116,8 +175,90 @@ func DecodeRequestHead(fields []Field, enableExtendedConnect bool) (RequestHead,
 		if head.Scheme == "" {
 			return RequestHead{}, ErrMalformedRequest
 		}
+		if !validRequestPath(head.Method, head.Path) {
+			return RequestHead{}, ErrMalformedRequest
+		}
 	}
 	return head, nil
+}
+
+func validURIScheme(scheme string) bool {
+	if len(scheme) == 0 || !isASCIIAlpha(scheme[0]) {
+		return false
+	}
+	for i := 1; i < len(scheme); i++ {
+		c := scheme[i]
+		if !isASCIIAlpha(c) && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlpha(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+func validRequestPath(method, path string) bool {
+	if path == "*" {
+		return method == "OPTIONS"
+	}
+	if len(path) == 0 || path[0] != '/' {
+		return false
+	}
+	query := false
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '?' && !query {
+			query = true
+			continue
+		}
+		if c == '%' {
+			if i+2 >= len(path) || !isHex(path[i+1]) || !isHex(path[i+2]) {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if isURIUnreserved(c) || isURISubDelimiter(c) || c == ':' || c == '@' || c == '/' || query && c == '?' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isURIUnreserved(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+func isURISubDelimiter(c byte) bool {
+	switch c {
+	case '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=':
+		return true
+	default:
+		return false
+	}
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func validRequestAuthority(authority string, requirePort, allowUserInfo bool) bool {
+	if authority == "" || strings.ContainsAny(authority, "/?#\\") {
+		return false
+	}
+	u, err := url.Parse("//" + authority)
+	if err != nil || u.Hostname() == "" || u.User != nil && !allowUserInfo ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.User == nil && u.Host != authority || u.User != nil && u.User.String()+"@"+u.Host != authority {
+		return false
+	}
+	return !requirePort || u.Port() != ""
 }
 
 func validHTTPToken(value string) bool {

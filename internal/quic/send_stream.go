@@ -7,9 +7,10 @@ import (
 	"sync"
 )
 
-// DefaultMaxStreamFramePayload leaves room in a 1200-byte UDP datagram for
-// large connection IDs, packet protection, and STREAM frame metadata.
-const DefaultMaxStreamFramePayload = 1000
+// DefaultMaxStreamFramePayload nearly fills the scheduler's 1120-byte frame
+// budget at the QUIC base datagram size while leaving room for maximum-width
+// stream ID, offset, and length varints.
+const DefaultMaxStreamFramePayload = 1100
 
 var (
 	ErrSendFlowControl  = errors.New("quic: send flow-control limit reached")
@@ -230,7 +231,7 @@ func (s *SendStream) Write(p []byte) (int, error) {
 			}
 			return written, err
 		}
-		if _, err := s.queue.Enqueue(frame); err != nil {
+		if _, err := s.queue.enqueueOwned(frame); err != nil {
 			s.flow.refundUnsent(reserved)
 			if written == 0 {
 				return 0, err

@@ -193,7 +193,7 @@ func StatelessResetToken(secret, cid []byte) ([]byte, error) {
 // IsStatelessReset checks whether datagram is a short-header packet ending
 // with expectedToken (RFC 9000 §10.3).
 func IsStatelessReset(datagram, expectedToken []byte) bool {
-	if len(expectedToken) != 16 || len(datagram) < 21 || datagram[0]&0x80 != 0 {
+	if len(expectedToken) != 16 || len(datagram) < 21 || datagram[0]&0xc0 != 0x40 {
 		return false
 	}
 	return subtle.ConstantTimeCompare(datagram[len(datagram)-16:], expectedToken) == 1
