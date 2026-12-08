@@ -1,6 +1,7 @@
 package fh
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 
@@ -68,6 +69,12 @@ func (a *App) ListenAutoTLS(domains []string, cacheDir string) error {
 	if err != nil {
 		return err
 	}
+	if a.cfg.EnableHTTP3 {
+		if err := a.startHTTP3(context.Background(), ":443", tlsConfig); err != nil {
+			_ = ln.Close()
+			return err
+		}
+	}
 	return a.Serve(secureTLSListener{Listener: tls.NewListener(ln, tlsConfig)})
 }
 
@@ -85,6 +92,12 @@ func (a *App) ListenAutoTLSWithGracefulShutdown(domains []string, cacheDir strin
 	ln, err := listenTCP(":https")
 	if err != nil {
 		return err
+	}
+	if a.cfg.EnableHTTP3 {
+		if err := a.startHTTP3(context.Background(), ":443", tlsConfig); err != nil {
+			_ = ln.Close()
+			return err
+		}
 	}
 	return a.runWithSignal(func() error { return a.Serve(secureTLSListener{Listener: tls.NewListener(ln, tlsConfig)}) })
 }

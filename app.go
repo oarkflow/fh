@@ -115,6 +115,13 @@ type Config struct {
 	TLSHandshakeTimeout time.Duration
 	// HTTP2IdleTimeout bounds the interval between HTTP/2 frames.
 	HTTP2IdleTimeout time.Duration
+	// HTTP3IdleTimeout bounds the QUIC/HTTP/3 connection idle timeout.
+	HTTP3IdleTimeout time.Duration
+	// EnableHTTP3 starts an HTTP/3 UDP listener alongside ListenTLS /
+	// ListenTLSContext and configures HTTP/3 options on the App.
+	EnableHTTP3 bool
+	// HTTP3 configures QUIC and HTTP/3 server limits when HTTP/3 is enabled.
+	HTTP3 HTTP3Options
 	MaxConnections   int
 	// MaxConnectionsPerIP limits simultaneously open TCP connections from one
 	// socket peer. It is enforced before TLS handshakes and HTTP parsing. Zero
@@ -246,6 +253,7 @@ var defaultConfig = Config{
 	MaxConnections:        10_000,
 	TLSHandshakeTimeout:   10 * time.Second,
 	HTTP2IdleTimeout:      120 * time.Second,
+	HTTP3IdleTimeout:      30 * time.Second,
 	Environment:           EnvProduction,
 	ErrorOptions:          ErrorOptions{Environment: EnvProduction},
 	ResourceCheckInterval: 250 * time.Millisecond,
@@ -283,6 +291,15 @@ func WithTLSHandshakeTimeout(d time.Duration) Option {
 }
 func WithHTTP2IdleTimeout(d time.Duration) Option {
 	return func(c *Config) { c.HTTP2IdleTimeout = d; c.secureHTTP2IdleTimeoutExplicit = true }
+}
+func WithHTTP3IdleTimeout(d time.Duration) Option {
+	return func(c *Config) { c.HTTP3IdleTimeout = d }
+}
+func WithEnableHTTP3(enabled bool) Option {
+	return func(c *Config) { c.EnableHTTP3 = enabled }
+}
+func WithHTTP3Options(opts HTTP3Options) Option {
+	return func(c *Config) { c.HTTP3 = opts }
 }
 func WithShutdownTimeout(d time.Duration) Option {
 	return func(c *Config) { c.ShutdownTimeout = d }
@@ -693,6 +710,9 @@ func applyConfigDefaults(cfg *Config) {
 	}
 	if cfg.HTTP2IdleTimeout <= 0 {
 		cfg.HTTP2IdleTimeout = defaultConfig.HTTP2IdleTimeout
+	}
+	if cfg.HTTP3IdleTimeout <= 0 {
+		cfg.HTTP3IdleTimeout = defaultConfig.HTTP3IdleTimeout
 	}
 	if cfg.RequestBodyTimeout <= 0 {
 		cfg.RequestBodyTimeout = defaultConfig.RequestBodyTimeout
@@ -1229,6 +1249,12 @@ func (a *App) ListenTLSContext(ctx context.Context, addr, certFile, keyFile stri
 	ln, err := listenTCP(addr)
 	if err != nil {
 		return err
+	}
+	if a.cfg.EnableHTTP3 {
+		if err := a.startHTTP3(ctx, addr, tlsConfig); err != nil {
+			_ = ln.Close()
+			return err
+		}
 	}
 	return a.ServeContext(ctx, secureTLSListener{Listener: tls.NewListener(ln, tlsConfig)})
 }

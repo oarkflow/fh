@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fh — Single-Server HTTP/1.1 + HTTP/2 + HTTP/3</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #233047;
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --purple: #a78bfa;
+      --code: #0d131d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      padding: 2rem 1.25rem 4rem;
+    }
+    .container { max-width: 1080px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 1.75rem;
+      padding-bottom: 1.25rem;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 1.65rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); margin: 0.25rem 0 0; font-size: 0.95rem; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.15rem 1.25rem;
+    }
+    .card h2 {
+      margin: 0 0 0.6rem;
+      font-size: 1.05rem;
+      color: var(--accent);
+    }
+    .card p, .card li { color: var(--muted); font-size: 0.92rem; }
+    .card ul { margin: 0.4rem 0 0; padding-left: 1.15rem; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--code);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    code { padding: 0.12rem 0.38rem; font-size: 0.85em; color: #dbeafe; }
+    pre {
+      padding: 0.85rem 1rem;
+      overflow-x: auto;
+      font-size: 0.84rem;
+      margin: 0.6rem 0 0;
+      color: #dbeafe;
+    }
+    .flow {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+      margin-top: 0.75rem;
+      font-size: 0.85rem;
+    }
+    .pill {
+      padding: 0.3rem 0.6rem;
+      border-radius: 6px;
+      background: var(--code);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .arrow { color: var(--accent); font-weight: 700; }
+    .tester {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1.5rem;
+    }
+    .tester h2 { margin: 0 0 0.75rem; font-size: 1.1rem; }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      margin-bottom: 1rem;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #1a2436;
+      color: var(--text);
+      padding: 0.5rem 0.85rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    button:hover {
+      border-color: var(--accent);
+      background: #202d44;
+    }
+    .meta-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 0.6rem;
+      font-size: 0.85rem;
+    }
+    .meta-item {
+      background: var(--code);
+      border: 1px solid var(--border);
+      padding: 0.3rem 0.65rem;
+      border-radius: 6px;
+      color: var(--muted);
+    }
+    .meta-item strong { color: var(--green); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>fh Single-Server HTTP/1.1 + HTTP/2 + HTTP/3</h1>
+        <p class="subtitle">One <code>fh.App</code>, one TLS address, unified router &amp; middleware across TCP and QUIC UDP.</p>
+      </div>
+      <div class="badge" id="page-proto">Page Protocol: detecting...</div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>What This Is</h2>
+        <p>
+          A single <code>fh.App</code> configured with <code>WithEnableHTTP3(true)</code> serves
+          <strong>HTTP/1.1</strong>, <strong>HTTP/2</strong> (over TCP/TLS ALPN), and
+          <strong>HTTP/3</strong> (over UDP/QUIC v1 &amp; v2) on the exact same port.
+        </p>
+        <div class="flow">
+          <span class="pill">TCP :8443 (H1/H2)</span>
+          <span class="arrow">+</span>
+          <span class="pill">UDP :8443 (QUIC H3)</span>
+          <span class="arrow">&rarr;</span>
+          <span class="pill">fh.App Router &amp; Ctx</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>How It Works</h2>
+        <ul>
+          <li><code>ListenTLSContext</code> opens TCP TLS (ALPN <code>h2</code>, <code>http/1.1</code>) and UDP QUIC (ALPN <code>h3</code>).</li>
+          <li><code>AltSvcMiddleware</code> emits <code>Alt-Svc: h3=":port"; ma=86400</code> on H1/H2 responses so browsers upgrade subsequent requests to HTTP/3.</li>
+          <li>Every route, param, cookie, JSON body, and middleware runs identically via <code>fh.Ctx</code>.</li>
+        </ul>
+      </section>
+
+      <section class="card">
+        <h2>What to Expect</h2>
+        <ul>
+          <li><strong>First load:</strong> Browser connects over HTTP/2 (or HTTP/1.1) and receives <code>Alt-Svc</code>.</li>
+          <li><strong>Upgrade:</strong> Subsequent requests (or <code>curl --http3</code>) negotiate <code>h3</code> over QUIC.</li>
+          <li><strong>Headers:</strong> Every response includes <code>X-Served-Protocol</code> and <code>X-Response-Time</code>.</li>
+        </ul>
+      </section>
+    </div>
+
+    <section class="tester">
+      <h2>Live Interactive Route Tester</h2>
+      <div class="btn-row">
+        <button onclick="callEndpoint('GET', '/api/overview')">GET /api/overview</button>
+        <button onclick="callEndpoint('GET', '/health')">GET /health</button>
+        <button onclick="callEndpoint('GET', '/users/42?verbose=true')">GET /users/42?verbose=true</button>
+        <button onclick="callEndpoint('POST', '/echo', {message:'hello across HTTP/1+2+3'})">POST /echo</button>
+        <button onclick="callEndpoint('GET', '/cookies')">GET /cookies</button>
+        <button onclick="callEndpoint('GET', '/api/v1/info')">GET /api/v1/info</button>
+        <button onclick="callEndpoint('POST', '/api/v1/items', {name:'router', qty:3})">POST /api/v1/items</button>
+      </div>
+      <div class="meta-bar">
+        <div class="meta-item">Status: <strong id="res-status">—</strong></div>
+        <div class="meta-item">Browser Hop Protocol: <strong id="res-hop">—</strong></div>
+        <div class="meta-item">X-Served-Protocol: <strong id="res-proto">—</strong></div>
+        <div class="meta-item">Alt-Svc: <strong id="res-altsvc">—</strong></div>
+        <div class="meta-item">Time: <strong id="res-time">—</strong></div>
+      </div>
+      <pre id="res-body">Click any route button above to inspect the live response...</pre>
+    </section>
+
+    <section class="card">
+      <h2>Test All 3 Protocols via CLI (<code>curl</code>)</h2>
+      <pre>curl -k --http1.1 -i https://127.0.0.1:8443/api/overview
+curl -k --http2   -i https://127.0.0.1:8443/users/42?verbose=true
+curl -k --http3   -i https://127.0.0.1:8443/api/v1/info
+curl -k --http3   -X POST -H "Content-Type: application/json" -d '{"name":"widget","qty":2}' https://127.0.0.1:8443/api/v1/items</pre>
+    </section>
+  </div>
+
+  <script>
+    (function detectPageProtocol() {
+      const nav = performance.getEntriesByType('navigation')[0];
+      const proto = (nav && nav.nextHopProtocol) ? nav.nextHopProtocol : 'unknown';
+      document.getElementById('page-proto').textContent = 'Page Protocol: ' + proto;
+    })();
+
+    async function callEndpoint(method, path, bodyObj) {
+      const statusEl = document.getElementById('res-status');
+      const hopEl = document.getElementById('res-hop');
+      const protoEl = document.getElementById('res-proto');
+      const altSvcEl = document.getElementById('res-altsvc');
+      const timeEl = document.getElementById('res-time');
+      const bodyEl = document.getElementById('res-body');
+
+      statusEl.textContent = 'loading...';
+      const opts = { method, headers: {} };
+      if (bodyObj !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+
+      const t0 = performance.now();
+      try {
+        const res = await fetch(path, opts);
+        const elapsed = (performance.now() - t0).toFixed(2) + ' ms';
+        const text = await res.text();
+        let formatted = text;
+        try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch (_) {}
+
+        const resources = performance.getEntriesByName(location.origin + path);
+        const last = resources.length ? resources[resources.length - 1] : null;
+        const hop = (last && last.nextHopProtocol) ? last.nextHopProtocol : 'n/a';
+
+        statusEl.textContent = res.status + ' ' + res.statusText;
+        hopEl.textContent = hop;
+        protoEl.textContent = res.headers.get('X-Served-Protocol') || 'n/a';
+        altSvcEl.textContent = res.headers.get('Alt-Svc') || 'n/a';
+        timeEl.textContent = res.headers.get('X-Response-Time') || elapsed;
+        bodyEl.textContent = formatted;
+      } catch (err) {
+        statusEl.textContent = 'error';
+        bodyEl.textContent = String(err);
+      }
+    }
+  </script>
+</body>
+</html>

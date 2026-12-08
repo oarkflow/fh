@@ -65,9 +65,12 @@ References: [Linux kernel CVE record](https://www.cve.org/CVERecord?id=CVE-2026-
 [Go MPTCP defaults](https://go.dev/doc/godebug#go-124).
 
 The best-supported shape is HTTP/1.1 or HTTP/2 behind a trusted CDN, WAF or
-load balancer, with TLS either at fh or at that trusted edge. HTTP/3, gRPC and
-GraphQL servers are not built in. Default rate-limit, cache, session, replay,
-cluster and EventHub state is process-local unless a shared store is supplied.
+load balancer, with TLS either at fh or at that trusted edge. fh also has an
+opt-in custom HTTP/3/QUIC implementation, but it remains experimental until
+the independent interoperability, security, WAN and performance gates below
+pass. There is no built-in gRPC or GraphQL server. Default rate-limit, cache,
+session, replay, cluster and EventHub state is process-local unless a shared
+store is supplied.
 
 Custom kernel transports, XDP and secure browser/WASM transport require the
 additional platform and security gates described below.
@@ -313,7 +316,13 @@ and session stores. See [Secure WASM Transport](secure-wasm-transport.md).
 
 ## Known product limitations
 
-- no HTTP/3/QUIC, gRPC server or GraphQL server;
+- a custom QUIC v1/v2 and HTTP/3 client/server implementation exists under
+  `internal/quic` and `internal/http3`, but it has not passed independent
+  interoperability testing, an external security audit, WAN loss/migration
+  exercises, sustained load testing, or congestion-fairness benchmarks. Treat
+  HTTP/3 as experimental until those release gates pass; server push, 0-RTT,
+  and priority-based stream scheduling are not supported;
+- no gRPC server or GraphQL server;
 - no built-in OTLP exporter;
 - process-local defaults for distributed state;
 - pre-v1 API compatibility;

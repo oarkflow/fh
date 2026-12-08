@@ -31,6 +31,7 @@ const (
 	ctxFlagNon200        = 1 << 5 // status != StatusOK
 	ctxFlagH2Connect     = 1 << 6 // RFC 8441 extended CONNECT stream (c.h2.stream.protocol != "")
 	ctxFlagAutoETag      = 1 << 7
+	ctxFlagH3            = 1 << 8
 )
 
 var (
@@ -311,6 +312,7 @@ type DefaultCtx struct {
 	streamTransform          func(io.Writer) (io.WriteCloser, error)
 	bufferedResponseReserved int64
 	h2                       *h2Response
+	h3                       *h3Response
 	cachedIP                 string
 
 	handlers     []HandlerFunc
@@ -465,6 +467,7 @@ func (c *DefaultCtx) clearForPool() {
 	c.bodyTransform = nil
 	c.streamTransform = nil
 	c.h2 = nil
+	c.h3 = nil
 	c.requestContext = context.Background()
 	c.multipartForm = nil
 	c.multipartErr = nil
@@ -1843,6 +1846,9 @@ func (c *DefaultCtx) writeResponseString(s string) error {
 	if c.h2 != nil {
 		return c.h2.writeResponse(c, []byte(s))
 	}
+	if c.h3 != nil {
+		return c.h3.writeResponse(c, []byte(s))
+	}
 	if c.bodyTransform != nil && responseBodyAllowed(c.status) {
 		return c.writeResponse([]byte(s))
 	}
@@ -2295,6 +2301,9 @@ func (c *DefaultCtx) writeResponse(body []byte) error {
 	}
 	if c.h2 != nil {
 		return c.h2.writeResponse(c, body)
+	}
+	if c.h3 != nil {
+		return c.h3.writeResponse(c, body)
 	}
 	if c.responded {
 		return nil
