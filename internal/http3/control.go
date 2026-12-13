@@ -18,6 +18,7 @@ type ControlStreamState struct {
 	PeerIsClient     bool
 	settingsReceived bool
 	Settings         Settings
+	Priorities       *PriorityScheduler
 	goawaySeen       bool
 	lastGoAwayID     uint64
 	maxPushID        uint64
@@ -87,13 +88,17 @@ func (s *ControlStreamState) HandleFrame(frame Frame) (*Settings, error) {
 		if !s.PeerIsClient {
 			return nil, ErrUnexpectedFrame
 		}
-		id, _, err := quic.ReadVarint(frame.Payload)
+		id, rest, err := quic.ReadVarint(frame.Payload)
 		if err != nil {
 			return nil, ErrMalformedFrame
 		}
 		if id&0x03 != 0 {
 			return nil, ErrHTTP3ID
 		}
+		if s.Priorities == nil {
+			s.Priorities = NewPriorityScheduler()
+		}
+		s.Priorities.Set(id, ParsePriority(string(rest)))
 	case FramePriorityUpdatePush:
 		if !s.PeerIsClient {
 			return nil, ErrUnexpectedFrame
@@ -108,3 +113,11 @@ func (s *ControlStreamState) HandleFrame(frame Frame) (*Settings, error) {
 }
 
 func (s *ControlStreamState) SettingsReceived() bool { return s != nil && s.settingsReceived }
+
+// PriorityFor returns the latest RFC 9218 priority for streamID.
+func (s *ControlStreamState) PriorityFor(streamID uint64) StreamPriority {
+	if s == nil || s.Priorities == nil {
+		return DefaultStreamPriority()
+	}
+	return s.Priorities.Get(streamID)
+}

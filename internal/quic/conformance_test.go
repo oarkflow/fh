@@ -466,11 +466,11 @@ func TestECNLifecycleLateLostACKOnlyNonAdvancingAndPathReset(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Newly acked ECT(0): 10..19 (10) + 100 (1) + 105 (1) = 12, so total ECT(0) = 4 + 12 = 16.
+	// Newly acked ECT(0): 0..9 (10, from prior non-ECN ACK) + 10..19 (10) + 100 (1) + 105 (1) = 22, so total ECT(0) = 4 + 22 = 26.
 	if _, err := r.OnAck(Frame{
 		Type:   uint64(FrameAckECN),
 		Ranges: []AckRange{{Smallest: 105, Largest: 105}, {Smallest: 100, Largest: 100}, {Smallest: 10, Largest: 19}},
-		ECN:    [3]uint64{16, 0, 0},
+		ECN:    [3]uint64{26, 0, 0},
 	}, t0.Add(20*time.Millisecond), true); err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +488,7 @@ func TestECNLifecycleLateLostACKOnlyNonAdvancingAndPathReset(t *testing.T) {
 	if _, err := r.OnAck(Frame{
 		Type:   uint64(FrameAckECN),
 		Ranges: []AckRange{{Smallest: 106, Largest: 106}},
-		ECN:    [3]uint64{16, 0, 0}, // should have increased to 17
+		ECN:    [3]uint64{26, 0, 0}, // should have increased to 27
 	}, t0.Add(30*time.Millisecond), true); err != nil {
 		t.Fatal(err)
 	}

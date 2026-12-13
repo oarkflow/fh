@@ -152,7 +152,11 @@ func DialClient(ctx context.Context, addr string, config ClientConfig) (*ClientC
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.ListenPacket("udp", "")
+	network := "udp6"
+	if udpAddr.IP.To4() != nil {
+		network = "udp4"
+	}
+	conn, err := net.ListenPacket(network, "")
 	if err != nil {
 		return nil, err
 	}

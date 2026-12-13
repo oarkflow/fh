@@ -1,6 +1,8 @@
 package fh
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,3 +57,84 @@ func TestHTTP3HandlerAndAltSvcMiddleware(t *testing.T) {
 		t.Fatalf("unexpected X-Proto header: %q", got)
 	}
 }
+
+func TestHTTP3StatsStreamTunnelAndClientFallback(t *testing.T) {
+	app := New(WithEnableHTTP3(true), WithHTTP3Options(HTTP3Options{
+		EnableConnectProtocol: true,
+	}))
+	if !app.cfg.HTTP3.EnableConnectProtocol {
+		t.Fatal("expected EnableConnectProtocol=true")
+	}
+	app.Get("/stats", app.HTTP3StatsHandler())
+	app.Get("/stream", func(c Ctx) error {
+		return HTTP3Stream(c, http.StatusOK, "text/event-stream", func(w io.Writer, flush func()) error {
+			_, _ = io.WriteString(w, "data: chunk-1\n\n")
+			flush()
+			_, _ = io.WriteString(w, "data: chunk-2\n\n")
+			flush()
+			return nil
+		})
+	})
+	app.Connect("/tunnel", func(c Ctx) error {
+		return HTTP3Tunnel(c, func(protocol string, body io.Reader, w io.Writer, flush func()) error {
+			in, _ := io.ReadAll(body)
+			_, _ = io.WriteString(w, protocol+":"+string(in))
+			flush()
+			return nil
+		})
+	})
+
+	h := app.HTTP3Handler()
+	// 1. Stats handler.
+	recStats := httptest.NewRecorder()
+	h.ServeHTTP(recStats, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	if recStats.Code != http.StatusOK || !strings.Contains(recStats.Body.String(), `"active_connections":0`) {
+		t.Fatalf("unexpected stats response: code=%d body=%q", recStats.Code, recStats.Body.String())
+	}
+
+	// 2. Streaming handler.
+	recStream := httptest.NewRecorder()
+	h.ServeHTTP(recStream, httptest.NewRequest(http.MethodGet, "/stream", nil))
+	if recStream.Code != http.StatusOK || !strings.Contains(recStream.Body.String(), "data: chunk-2") {
+		t.Fatalf("unexpected stream response: code=%d body=%q", recStream.Code, recStream.Body.String())
+	}
+
+	// 3. Extended CONNECT tunnel handler.
+	reqTunnel := httptest.NewRequest(http.MethodConnect, "/tunnel", strings.NewReader("hello"))
+	reqTunnel.Header.Set(":protocol", "websocket")
+	recTunnel := httptest.NewRecorder()
+	h.ServeHTTP(recTunnel, reqTunnel)
+	if recTunnel.Code != http.StatusOK || recTunnel.Body.String() != "websocket:hello" {
+		t.Fatalf("unexpected tunnel response: code=%d body=%q", recTunnel.Code, recTunnel.Body.String())
+	}
+
+	// 4. HTTP3Client fallback + Alt-Svc discovery.
+	fb := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("fallback-ok")),
+		}
+		resp.Header.Set("Alt-Svc", `h3=":8443"; ma=3600`)
+		return resp, nil
+	})
+	client := NewHTTP3Client(HTTP3ClientConfig{
+		Timeout:           150 * time.Millisecond,
+		EnableFallback:    true,
+		FallbackTransport: fb,
+	})
+	defer client.Close()
+	resp, err := client.Get(context.Background(), "https://127.0.0.1:1/test")
+	if err != nil {
+		t.Fatalf("HTTP3Client fallback failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "fallback-ok" || !client.HasAltSvc("127.0.0.1:1") {
+		t.Fatalf("unexpected fallback body=%q altSvc=%v", string(body), client.HasAltSvc("127.0.0.1:1"))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

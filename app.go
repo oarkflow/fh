@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/oarkflow/fh/internal/http3"
 	"github.com/oarkflow/fh/kernel"
 	"github.com/oarkflow/fh/mira"
 )
@@ -608,6 +609,7 @@ type App struct {
 	miraServers           []*mira.SecureServer
 	miraShutdownOnce      sync.Once
 	miraShutdownDone      chan struct{}
+	http3Srv              atomic.Pointer[http3.Server]
 	miraShutdownErr       error // guarded by miraMu
 }
 
